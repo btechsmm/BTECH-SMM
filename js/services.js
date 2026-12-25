@@ -49,17 +49,42 @@ function preload() {
   return _loading;
 }
 
+/**
+ * Fallback only (older database without catalogue_services()): hide services the server says cannot be fulfilled.
+ * The normal path is the catalogue_services() RPC below, which returns ONLY purchasable services, so nothing unavailable
+ * ever reaches the browser. The server still re-checks before any charge.
+ */
+async function applyAvailability(rows) {
+  try {
+    const { data, error } = await supabase.rpc("catalogue_unavailable");
+    if (error || !Array.isArray(data)) return rows;
+    const off = new Set(data.map((x) => String(x.id)));
+    return rows.filter((r) => !off.has(String(r.id)));
+  } catch (_e) {
+    return rows;
+  }
+}
+
+/** Public catalogue straight from the database's purchasable-only list; falls back to the table query if the RPC is absent. */
+async function fetchCatalogueRows() {
+  const rpc = await supabase.rpc("catalogue_services");
+  if (!rpc.error && Array.isArray(rpc.data)) return { rows: rpc.data, filtered: true };
+  const { data, error } = await supabase
+    .from("services")
+    .select("*")
+    .eq("active", true)
+    .eq("visible", true)
+    .order("display_order", { ascending: true })
+    .order("featured", { ascending: false });
+  if (error) throw error;
+  return { rows: data || [], filtered: false };
+}
+
 async function loadServices() {
   try {
-    const { data, error } = await supabase
-      .from("services")
-      .select("*")
-      .eq("active", true)
-      .eq("visible", true)
-      .order("display_order", { ascending: true })
-      .order("featured", { ascending: false });
-    if (error) throw error;
-    _services = (data || []).map(mapRow);
+    const { rows, filtered } = await fetchCatalogueRows();
+    const mapped = rows.map(mapRow);
+    _services = filtered ? mapped : await applyAvailability(mapped);
     _hasError = false;
   } catch (err) {
     console.error("Unable to load services from Supabase:", err.message || err);
@@ -241,7 +266,9 @@ function serviceCard(svc) {
       <div class="service-card__price"><dt>Starting at</dt><dd>${formatCurrency(svc.pricePer1000)} <span class="muted">/ ${escapeHtml(unit)}</span></dd></div>
       <div><dt>Min – Max</dt><dd>${formatNumber(svc.min)} – ${formatNumber(svc.max)}</dd></div>
     </dl>
-    <a class="btn btn--primary btn--block" href="service-order?service=${encodeURIComponent(svc.id)}">Order Now</a>
+    ${svc.unavailable
+      ? `<p class="service-card__notice" role="status">Temporarily unavailable. Please check back soon.</p><span class="btn btn--primary btn--block is-disabled" aria-disabled="true">Unavailable</span>`
+      : `<a class="btn btn--primary btn--block" href="service-order?service=${encodeURIComponent(svc.id)}">Order Now</a>`}
   </article>`;
 }
 
