@@ -31,7 +31,7 @@ const NAV = [
   ["SOC command", [["overview", "Command center", "grid"], ["events", "Event stream", "terminal"]]],
   ["Incident response", [["incidents", "Incidents", "alert"], ["findings", "Findings", "flag"], ["rules", "Detection rules", "sliders"]]],
   ["Defense workspaces", [["ws:identity", "Identity & Access", "user"], ["ws:database", "Database Defense", "db"],
-  ["ws:payment", "Payment Shield", "card"], ["ws:provider", "Provider Defense", "server"], ["ws:surface", "Attack Surface", "globe"]]],
+    ["ws:payment", "Payment Shield", "card"], ["ws:provider", "Provider Defense", "server"], ["ws:surface", "Attack Surface", "globe"]]],
   ["Security lab", [["checks", "Security checks", "flask"], ["sources", "Sources & topology", "radar"], ["audit", "Audit vault", "lock"]]],
 ];
 const TABS = NAV.flatMap(([, items]) => items.map(([k, l]) => [k, l]));
@@ -60,10 +60,8 @@ const ICON = {
 const ic = (n, cls = "") => `<svg class="cd-ic ${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${ICON[n] || ""}"/></svg>`;
 
 let root;
-const st = {
-  tab: "overview", overview: null, score: null, descriptions: {}, findingFilter: "open", incFilter: "active", prevPct: null, user: null, clock: null,
-  ev: { q: "", sev: "all", src: "all", sort: "desc", page: 1 }
-};
+const st = { tab: "overview", overview: null, score: null, descriptions: {}, findingFilter: "open", incFilter: "active", prevPct: null, user: null, clock: null,
+  ev: { q: "", sev: "all", src: "all", sort: "desc", page: 1 } };
 
 const rpc = async (name, args) => {
   const { data, error } = await supabase.rpc(name, args || {});
@@ -366,13 +364,11 @@ function topology(srcs) {
   const total = by.size, ok = [...by.values()].filter((x) => x.status === "connected").length;
   return `<svg class="cd-topo" viewBox="0 0 754 306" role="img" aria-label="Service map: ${ok} of ${total} monitored sources connected">
       ${edges}
-      ${nodes.map(([k, [x, y]]) => {
-    const sv = by.get(k); return `<g class="cd-node cd-node--${esc(sv.status)}" transform="translate(${x} ${y})">
+      ${nodes.map(([k, [x, y]]) => { const sv = by.get(k); return `<g class="cd-node cd-node--${esc(sv.status)}" transform="translate(${x} ${y})">
         <title>${esc(sv.label)}: ${esc(SRC_LABEL[sv.status] || sv.status)}</title>
         <rect width="${W}" height="${H}" rx="6"/><circle class="cd-node__dot" cx="16" cy="19" r="4.500"/>
         <text x="30" y="23" class="cd-node__t">${esc(trunc(sv.label))}</text>
-        <text x="16" y="43" class="cd-node__s">${esc(SRC_LABEL[sv.status] || sv.status)}</text></g>`;
-  }).join("")}
+        <text x="16" y="43" class="cd-node__s">${esc(SRC_LABEL[sv.status] || sv.status)}</text></g>`; }).join("")}
     </svg>
     <ul class="cd-topo-list">${nodes.map(([k]) => { const sv = by.get(k); return `<li class="cd-topo-list--${esc(sv.status)}"><i aria-hidden="true"></i><span>${esc(sv.label)}</span>${chip("src-" + sv.status, SRC_LABEL[sv.status] || sv.status)}</li>`; }).join("")}</ul>
     <ul class="cd-legend" aria-hidden="true"><li class="cd-legend--connected">Connected</li><li class="cd-legend--partial">Partial</li><li class="cd-legend--error">Error</li><li class="cd-legend--not_connected">Not connected</li></ul>
@@ -448,7 +444,7 @@ async function overviewView(body) {
             <span><b>${num(s.coverage)}%</b> of checks have evidence</span>
           </div>
           ${s.raw_score != null && s.score != null && Number(s.raw_score) !== Number(s.score)
-      ? `<p class="cd-note">Raw score ${num(s.raw_score)}, limited to ${num(s.score)} while serious checks fail.</p>` : ""}
+            ? `<p class="cd-note">Raw score ${num(s.raw_score)}, limited to ${num(s.score)} while serious checks fail.</p>` : ""}
           <p class="cd-note">${o.latest_assessment ? `Last saved ${esc(timeAgo(o.latest_assessment.computed_at))} (${num(o.latest_assessment.score)}).` : "No assessment saved yet."}</p>
         </div>
       </section>
@@ -478,7 +474,7 @@ async function overviewView(body) {
           <li><div>${sevChip(f.severity)} ${lvlChip(f.evidence_level)} <b class="cd-mono">${esc(f.code)}</b> ${esc(f.title)}</div>
           <p>${esc(f.recommendation || "")}</p></li>`).join("")}</ol>
           <button type="button" class="btn btn--ghost btn--sm" data-cd-go="findings">View all findings</button>`
-      : '<p class="muted">No open findings recorded.</p>'}
+          : '<p class="muted">No open findings recorded.</p>'}
       </section>
     </div>
 
@@ -486,12 +482,12 @@ async function overviewView(body) {
       <section class="cd-card cd-panel">
         <header class="cd-panel__h"><h4>Security event stream</h4><button type="button" class="btn btn--ghost btn--sm" data-cd-go="events">Open stream</button></header>
         ${(recent || []).length ? `<ul class="cd-feed">${recent.slice(0, 8).map((r) => `<li class="cd-ev--${esc(r.severity)}"><time class="cd-mono">${esc(stamp(r.occurred_at).slice(5, 19))}</time>${sevChip(r.severity)}<span class="cd-mono">${esc(r.event_type)}</span><small class="muted">${esc(r.source)}</small></li>`).join("")}</ul>`
-      : '<p class="muted">No events yet. Connect sources and press Collect now on the Sources page.</p>'}
+          : '<p class="muted">No events yet. Connect sources and press Collect now on the Sources page.</p>'}
       </section>
       <section class="cd-card cd-panel">
         <header class="cd-panel__h"><h4>Incident overview</h4><button type="button" class="btn btn--ghost btn--sm" data-cd-go="incidents">All incidents</button></header>
         ${active.length ? `<ul class="cd-feed cd-feed--inc">${active.map((i) => `<li>${sevChip(i.severity)}<span>${esc(i.title)}</span><small class="muted">${esc(STATUS_LABEL[i.status] || i.status)} · ${esc(i.event_count)} event(s)</small></li>`).join("")}</ul>`
-      : '<p class="muted">No active incidents. Incidents open automatically when a detection rule matches collected events.</p>'}
+          : '<p class="muted">No active incidents. Incidents open automatically when a detection rule matches collected events.</p>'}
       </section>
     </div>
 
@@ -500,14 +496,14 @@ async function overviewView(body) {
         <header class="cd-panel__h"><h4>Categories</h4></header>
         <ul class="cd-cats">
           ${cats.map((c) => {
-        const sp = c.score_pct;
-        const tone = sp == null ? "none" : sp >= 90 ? "ok" : sp >= 60 ? "mid" : "bad";
-        return `<li>
+            const sp = c.score_pct;
+            const tone = sp == null ? "none" : sp >= 90 ? "ok" : sp >= 60 ? "mid" : "bad";
+            return `<li>
               <div class="cd-cat__top"><span>${esc(c.label)}</span><small>${c.scored}/${c.checks} assessed · weight ${esc(c.weight)}</small></div>
               <div class="cd-cat__bar cd-cat__bar--${tone}" role="img" aria-label="${sp == null ? "No evidence" : `${num(sp, 0)} percent`}"><i style="width:${sp == null ? 0 : Math.max(2, Number(sp))}%"></i></div>
               <div class="cd-cat__val">${sp == null ? "No evidence yet" : `${num(sp, 0)}%`}</div>
             </li>`;
-      }).join("")}
+          }).join("")}
         </ul>
       </section>
       <div class="cd-stack">
@@ -521,7 +517,7 @@ async function overviewView(body) {
         <section class="cd-card cd-panel">
           <header class="cd-panel__h"><h4>Recent activity</h4><button type="button" class="btn btn--ghost btn--sm" data-cd-go="audit">Audit vault</button></header>
           ${(audit || []).length ? `<ul class="cd-feed cd-feed--audit">${audit.slice(0, 6).map((r) => `<li><time class="cd-mono">${esc(stamp(r.occurred_at).slice(5, 16))}</time><span class="cd-mono">${esc(r.action)}</span><small class="muted cd-mono">${short(r.actor_id)}</small></li>`).join("")}</ul>`
-      : '<p class="muted">Nothing recorded yet.</p>'}
+            : '<p class="muted">Nothing recorded yet.</p>'}
         </section>
       </div>
       <div class="cd-stack">
@@ -572,7 +568,7 @@ async function findingsView(body) {
     <div class="cd-filter">
       <label>Show <select data-cd-ff aria-label="Finding status filter">
         ${[["open", "Open & in progress"], ["accepted", "Accepted risk"], ["resolved", "Resolved"], ["all", "All"]]
-      .map(([k, l]) => `<option value="${k}" ${k === f ? "selected" : ""}>${l}</option>`).join("")}</select></label>
+          .map(([k, l]) => `<option value="${k}" ${k === f ? "selected" : ""}>${l}</option>`).join("")}</select></label>
       <span class="muted">${rows.length} finding${rows.length === 1 ? "" : "s"}</span>
     </div>
     <div class="cd-list">
@@ -619,12 +615,12 @@ function checksView(body) {
   body.innerHTML = `
     <p class="cd-note">Pass, partial and fail count toward the score. <b>Not assessed</b> and <b>out of date</b> do not: they lower coverage instead. Record a result only for something you have actually seen.</p>
     ${cats.map((c) => {
-    const list = checks.filter((k) => k.category === c.category);
-    return `<section class="cd-card cd-checkgrp">
+      const list = checks.filter((k) => k.category === c.category);
+      return `<section class="cd-card cd-checkgrp">
         <h4 class="cd-h">${esc(c.label)} <small>weight ${esc(c.weight)}</small></h4>
         <ul class="cd-checks">${list.map((k) => {
-      const d = st.descriptions[k.key] || {};
-      return `<li>
+          const d = st.descriptions[k.key] || {};
+          return `<li>
             <div class="cd-check__main">
               <div class="cd-check__t">${resChip(k.result)} ${sevChip(k.severity)} <span>${esc(k.title)}</span>${d.automated ? ' <small class="muted">(automatable)</small>' : ""}</div>
               ${d.description ? `<p class="cd-check__d">${esc(d.description)}</p>` : ""}
@@ -632,9 +628,9 @@ function checksView(body) {
             </div>
             <button type="button" class="btn btn--ghost btn--sm" data-cd-rec="${esc(k.key)}">Record result</button>
           </li>`;
-    }).join("")}</ul>
+        }).join("")}</ul>
       </section>`;
-  }).join("")}`;
+    }).join("")}`;
   body.querySelectorAll("[data-cd-rec]").forEach((b) => b.addEventListener("click", () => {
     openCheckDialog(checks.find((k) => k.key === b.dataset.cdRec));
   }));
@@ -765,7 +761,33 @@ async function workspaceView(body, key) {
   const wi = (incs || []).filter((i) => ACTIVE.includes(i.status) && w.rules.some((p) => (i.rule_key || "").startsWith(p)));
   const tally = { PASS: 0, PARTIAL: 0, FAIL: 0, UNKNOWN: 0, STALE: 0 };
   checks.forEach((k) => { if (k.result in tally) tally[k.result] += 1; });
-  body.innerHTML = `
+  // Provider Connection status (read-only; codes and timestamps only, never credentials). Needs migration_catalogue_autosync.sql.
+  let providerCard = "";
+  if (key === "provider") {
+    try {
+      const [{ data: ph, error: pherr }, cs] = await Promise.all([
+        supabase.rpc("admin_provider_health"),
+        supabase.rpc("admin_catalogue_status").then((r) => (r.error ? null : r.data), () => null),
+      ]);
+      if (!pherr && ph) {
+        const tone = ph.status === "HEALTHY" ? "ok" : ph.status === "UNKNOWN" ? "" : ph.status === "DEGRADED" ? "warn" : "bad";
+        const ct = cs ? (cs.catalogue === "UP_TO_DATE" ? "ok" : cs.catalogue === "SYNC_FAILED" ? "bad" : "warn") : "";
+        const stt = (cs && cs.states) || {};
+        const catTiles = cs ? `
+            <div class="cd-tile cd-tile--${ct}"><b>${esc(String(cs.catalogue).replace(/_/g, " "))}</b><span>Catalogue</span><small>last good sync: ${cs.last_successful_sync ? esc(formatDateTime(cs.last_successful_sync)) : "never"}</small></div>
+            <div class="cd-tile"><b>${num(stt.AVAILABLE || 0, 0)} / ${num(stt.UNAVAILABLE || 0, 0)} / ${num((stt.NEEDS_REVIEW || 0) + (stt.PENDING_VERIFICATION || 0) + (stt.PROVIDER_ERROR || 0), 0)}</b><span>Available / unavailable / needs review</span><small>${num(stt.DISABLED_BY_ADMIN || 0, 0)} disabled by admin · ${num(cs.import_needs_review || 0, 0)} imports waiting</small></div>` : "";
+        const errs = cs && (cs.latest_errors || []).length ? `<p class="muted"><b>Latest sync errors:</b> ${cs.latest_errors.map((e) => `${esc(formatDateTime(e.at))} ${esc(e.code || e.status)}`).join(" · ")}</p>` : "";
+        providerCard = `<section class="cd-card cd-panel" aria-label="Provider connection"><header class="cd-panel__h"><h4>Provider Connection: ${esc(String(ph.status).replace(/_/g, " "))}</h4></header>
+          <p class="${tone ? "" : "muted"}">${esc(ph.why || "")}</p>
+          <div class="cd-tiles cd-tiles--row">
+            <div class="cd-tile"><b>${num(ph.failures_60m || 0, 0)}/${num(ph.calls_60m || 0, 0)}</b><span>Failed calls, last hour</span><small>${num(ph.failed_syncs_24h || 0, 0)} failed syncs · ${num(ph.failed_orders_24h || 0, 0)} failed orders (24h)</small></div>
+            <div class="cd-tile"><b>${ph.last_success ? esc(formatDateTime(ph.last_success)) : "never"}</b><span>Last successful connection</span><small>sync: ${ph.last_successful_sync ? esc(formatDateTime(ph.last_successful_sync)) : "never"} · order: ${ph.last_successful_order ? esc(formatDateTime(ph.last_successful_order)) : "never"}</small></div>
+            <div class="cd-tile"><b>${ph.last_failure ? esc(formatDateTime(ph.last_failure)) : "none"}</b><span>Last failure</span><small>${ph.latency_ms != null ? "avg response " + num(Number(ph.latency_ms), 0) + " ms" : "response time not recorded yet"} · availability check: ${ph.last_availability_check ? esc(formatDateTime(ph.last_availability_check)) : "never"}</small></div>${catTiles}
+          </div>${errs}</section>`;
+      }
+    } catch (_e) { /* optional */ }
+  }
+  body.innerHTML = providerCard + `
     <p class="cd-note cd-note--lead">${esc(w.label)} brings together the existing checks, findings, events and incidents that belong to it. Nothing here is separate data: it is a filtered view.</p>
     <div class="cd-tiles cd-tiles--row" aria-label="${esc(w.label)} summary">
       <div class="cd-tile cd-tile--${openF.length ? "warn" : "ok"}"><b>${openF.length}</b><span>Open findings</span><small>${openF.filter((f) => f.severity === "critical").length} critical</small></div>
@@ -777,20 +799,18 @@ async function workspaceView(body, key) {
       <section class="cd-card cd-panel"><header class="cd-panel__h"><h4>Monitoring sources</h4></header>
         ${srcs.length ? `<div class="cd-srcs cd-srcs--tight">${srcs.map((x) => `<article class="cd-src cd-src--${esc(x.status)}"><header><span class="cd-dot" aria-hidden="true"></span><b>${esc(x.label)}</b>${chip("src-" + x.status, SRC_LABEL[x.status] || x.status)}</header>
           <p>${esc(x.detail || "")}</p><small class="muted">Last event: ${x.last_event_at ? esc(formatDateTime(x.last_event_at)) : "never"}</small></article>`).join("")}</div>`
-      : '<p class="muted">No monitored source is mapped to this area. Its checks are recorded by hand.</p>'}
+          : '<p class="muted">No monitored source is mapped to this area. Its checks are recorded by hand.</p>'}
       </section>
       <section class="cd-card cd-panel"><header class="cd-panel__h"><h4>Category health</h4></header>
-        <ul class="cd-cats">${cats.map((c) => {
-        const sp = c.score_pct, tone = sp == null ? "none" : sp >= 90 ? "ok" : sp >= 60 ? "mid" : "bad";
-        return `<li><div class="cd-cat__top"><span>${esc(c.label)}</span><small>${c.scored}/${c.checks} assessed</small></div>
+        <ul class="cd-cats">${cats.map((c) => { const sp = c.score_pct, tone = sp == null ? "none" : sp >= 90 ? "ok" : sp >= 60 ? "mid" : "bad";
+          return `<li><div class="cd-cat__top"><span>${esc(c.label)}</span><small>${c.scored}/${c.checks} assessed</small></div>
           <div class="cd-cat__bar cd-cat__bar--${tone}"><i style="width:${sp == null ? 0 : Math.max(2, Number(sp))}%"></i></div>
-          <div class="cd-cat__val">${sp == null ? "No evidence yet" : `${num(sp, 0)}%`}</div></li>`;
-      }).join("")}</ul>
+          <div class="cd-cat__val">${sp == null ? "No evidence yet" : `${num(sp, 0)}%`}</div></li>`; }).join("")}</ul>
       </section>
     </div>
     <section class="cd-card cd-panel"><header class="cd-panel__h"><h4>Findings</h4></header>
       ${openF.length ? `<ol class="cd-recs">${openF.map((f) => `<li><div>${sevChip(f.severity)} ${lvlChip(f.evidence_level)} <b class="cd-mono">${esc(f.code)}</b> ${esc(f.title)}</div><p>${esc(f.recommendation || "")}</p></li>`).join("")}</ol>`
-      : '<p class="muted">No open findings in this area.</p>'}
+        : '<p class="muted">No open findings in this area.</p>'}
     </section>
     <section class="cd-card cd-panel"><header class="cd-panel__h"><h4>Checks</h4><button type="button" class="btn btn--ghost btn--sm" data-cd-go="checks">Record results</button></header>
       <ul class="cd-checks">${checks.map((k) => `<li><div class="cd-check__main"><div class="cd-check__t">${resChip(k.result)} ${sevChip(k.severity)} <span>${esc(k.title)}</span></div>
@@ -798,7 +818,7 @@ async function workspaceView(body, key) {
     </section>
     <section class="cd-card cd-panel"><header class="cd-panel__h"><h4>Recent events from these sources</h4><button type="button" class="btn btn--ghost btn--sm" data-cd-go="events">Open stream</button></header>
       ${(evs || []).length ? `<div class="cd-tablewrap cd-stream"><table class="cd-table cd-table--stream"><thead><tr><th>Time</th><th>Severity</th><th>Event</th><th>Source</th><th>Description</th><th>Status</th><th>Action</th></tr></thead><tbody data-cd-wsrows>${streamRows(evs, null)}</tbody></table></div>`
-      : `<p class="muted">${srcs.length && srcs.every((x) => x.status === "not_connected") ? "These sources are not connected, so an empty list does not mean nothing is happening." : "No events from these sources in the retention window."}</p>`}
+        : `<p class="muted">${srcs.length && srcs.every((x) => x.status === "not_connected") ? "These sources are not connected, so an empty list does not mean nothing is happening." : "No events from these sources in the retention window."}</p>`}
     </section>`;
   wireStream(body);
 }
@@ -825,7 +845,7 @@ async function incidentsView(body) {
     <div class="cd-filter">
       <label>Show <select data-cd-if aria-label="Incident filter">
         ${[["active", "Active (open, investigating, contained)"], ["closed", "Closed"], ["all", "All"]]
-      .map(([k, l]) => `<option value="${k}" ${k === f ? "selected" : ""}>${l}</option>`).join("")}</select></label>
+          .map(([k, l]) => `<option value="${k}" ${k === f ? "selected" : ""}>${l}</option>`).join("")}</select></label>
       <span class="muted">${rows.length} incident${rows.length === 1 ? "" : "s"}</span>
     </div>
     ${rows.length ? "" : `<div class="cd-empty"><b>${f === "active" ? "No active incidents." : "Nothing here."}</b>
@@ -848,7 +868,7 @@ async function incidentsView(body) {
           <div data-cd-evbox="${esc(r.id)}"><p class="muted">Open to load.</p></div>
           <h5>Timeline</h5>
           <ol class="cd-timeline">${notes.filter((n) => n.incident_id === r.id).map((n) =>
-        `<li><time>${esc(formatDateTime(n.at))}</time> <span class="cd-chip cd-chip--lvl-unverified">${esc(n.kind)}</span> ${esc(n.body)}</li>`).join("")}</ol>
+            `<li><time>${esc(formatDateTime(n.at))}</time> <span class="cd-chip cd-chip--lvl-unverified">${esc(n.kind)}</span> ${esc(n.body)}</li>`).join("")}</ol>
           <div class="cd-find__act">
             <select data-cd-ist="${esc(r.id)}" aria-label="New status">
               ${Object.entries(STATUS_LABEL).map(([k, l]) => `<option value="${k}" ${k === r.status ? "selected" : ""}>${l}</option>`).join("")}</select>
@@ -1014,8 +1034,8 @@ async function sourcesView(body) {
     <h4 class="cd-h" style="margin-top:var(--sp-5)">Approved administrators</h4>
     <div class="cd-card">
       <p style="margin:0 0 var(--sp-2)">${(base || []).length
-      ? `${(base || []).length} admin account${(base || []).length === 1 ? "" : "s"} approved, last on ${esc(formatDateTime(lastApproved))}. Any admin outside this list raises a critical event.`
-      : "No approved list yet, so a newly created admin account would not be flagged."}</p>
+        ? `${(base || []).length} admin account${(base || []).length === 1 ? "" : "s"} approved, last on ${esc(formatDateTime(lastApproved))}. Any admin outside this list raises a critical event.`
+        : "No approved list yet, so a newly created admin account would not be flagged."}</p>
       <button type="button" class="btn btn--ghost btn--sm" data-cd-approve>Approve current admin accounts</button>
       <p class="cd-note">Do this only after checking that every account with the admin role is yours and still needed.</p>
     </div>`;
