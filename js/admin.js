@@ -292,6 +292,12 @@ async function loadProviderMappings() {
   } catch (_e) { /* optional */ }
   renderUnpurchasable(table, availRows);
   loadCatalogueTools().catch(() => {});
+  // Delivery-speed labels (migration_service_speed.sql). Optional: without it the control simply does not appear.
+  const speedMap = new Map();
+  try {
+    const { data: sp, error: sperr } = await supabase.rpc("admin_service_speeds");
+    if (!sperr && Array.isArray(sp)) sp.forEach((x) => speedMap.set(String(x.service_id), x));
+  } catch (_e) { /* optional */ }
 
   if (rows.length === 0) {
     if (table) table.hidden = true;
@@ -321,7 +327,11 @@ async function loadProviderMappings() {
             ? `<span class="badge badge--status badge--cancelled">Not found on provider</span>`
             : `<span class="badge badge--status badge--pending">Not yet synced</span>`;
       const reason = av && av.status && av.status.purchasable === false && av.status.reason ? `<div class="muted" style="font-size:.8rem;margin-top:4px;max-width:280px">${escapeHtml(av.status.reason)}</div>` : "";
-      const visToggle = "";
+      const spd = speedMap.get(String(m.service_id));
+      const visToggle = spd ? `<label class="muted" style="display:flex;gap:6px;align-items:center;font-size:.8rem;margin-top:6px">Speed label
+        <select data-speed-set="${escapeHtml(String(m.service_id))}" style="font-size:.8rem">
+          ${[["auto", spd.measured_tier ? `Auto (measured: ${spd.measured_tier})` : "Auto (no data: none shown)"], ["fast", "Fast"], ["normal", "Normal"], ["slow", "Slow"], ["none", "Hide label"]].map(([v, t]) => `<option value="${v}" ${(spd.override || "auto") === v ? "selected" : ""}>${escapeHtml(t)}</option>`).join("")}
+        </select></label>` : "";
       return `<tr>
         <td data-label="BTECH Service">${escapeHtml(m.services?.name || m.service_id)}</td>
         <td data-label="Delix Service ID">${escapeHtml(m.provider_service_ref)}</td>
@@ -339,6 +349,14 @@ async function loadProviderMappings() {
       </tr>`;
     })
     .join("");
+
+  body.querySelectorAll("[data-speed-set]").forEach((sel) =>
+    sel.addEventListener("change", async () => {
+      const { error } = await supabase.rpc("admin_set_service_speed", { p_service_id: sel.dataset.speedSet, p_tier: sel.value });
+      if (error) { setProviderMessage(error.message, true); return; }
+      setProviderMessage(sel.value === "auto" ? "Speed label set to automatic (from Delix's measured average)." : "Speed label saved. Syncs never overwrite it.");
+    })
+  );
 
 
   body.querySelectorAll("[data-edit-mapping]").forEach((btn) =>
@@ -404,8 +422,8 @@ async function loadCatalogueTools() {
     box.addEventListener("change", onCatalogueToolsChange);
   }
   const safe = async (name, args) => { try { const { data, error } = await supabase.rpc(name, args); return error ? null : data; } catch (_e) { return null; } };
-  const [review, history, cfg0, health, cstat] = await Promise.all([
-    safe("admin_catalogue_review"), safe("admin_catalogue_sync_history", { p_limit: 5 }), safe("admin_catalogue_sync_config_get"), safe("admin_provider_health"), safe("admin_catalogue_status"),
+  const [review, history, cfg0, health, cstat, spdCfg] = await Promise.all([
+    safe("admin_catalogue_review"), safe("admin_catalogue_sync_history", { p_limit: 5 }), safe("admin_catalogue_sync_config_get"), safe("admin_provider_health"), safe("admin_catalogue_status"), safe("admin_speed_settings_get"),
   ]);
   const cfg = cfg0 || (await safe("admin_catalogue_sync_settings_get"));
   const cfgMin = cfg ? Number(cfg.interval_minutes) || (Number(cfg.interval_hours) || 6) * 60 : 15;
@@ -426,6 +444,12 @@ async function loadCatalogueTools() {
       ${rev ? `<div class="table-card"><table class="data-table"><thead><tr><th>Provider service</th><th>Why</th><th>Cost → price (+30%)</th><th></th></tr></thead><tbody>${rev}</tbody></table></div>` : `<p class="muted">Nothing is waiting for review.</p>`}</details>
     <details style="margin-bottom:.75rem"><summary><strong>Sync history</strong></summary>
       ${hist ? `<div class="table-card"><table class="data-table"><thead><tr><th>Started</th><th>Run</th><th>Result</th><th>Counts</th></tr></thead><tbody>${hist}</tbody></table></div>` : `<p class="muted">No syncs recorded yet.</p>`}</details>
+    ${spdCfg ? `<details style="margin-bottom:.75rem"><summary><strong>Delivery speed labels</strong></summary>
+      <div style="display:flex;flex-wrap:wrap;gap:.75rem;align-items:center;margin:.5rem 0">
+        <label>Fast = up to <input type="number" min="1" value="${Number(spdCfg.fast_max_minutes)}" data-speed-fast style="width:5rem"> min per 1,000</label>
+        <label>Slow = more than <input type="number" min="2" value="${Number(spdCfg.slow_min_minutes)}" data-speed-slow style="width:5rem"> min per 1,000</label>
+        <button type="button" class="btn btn--secondary btn--sm" data-speed-save>Save</button>
+        <span class="muted" style="font-size:.8rem">Labels come from the provider's measured average delivery time. Services without a measurement show no label unless you set one on the mapping row.</span></div></details>` : ""}
     <details style="margin-bottom:.75rem"><summary><strong>Automatic sync &amp; pricing</strong></summary>
       <div style="display:flex;flex-wrap:wrap;gap:.75rem;align-items:center;margin:.5rem 0">
         <label style="display:flex;gap:6px;align-items:center"><input type="checkbox" data-sync-enabled ${cfg && cfg.enabled ? "checked" : ""}> Scheduled sync enabled</label>
@@ -473,6 +497,10 @@ async function onCatalogueToolsClick(e) {
       const { error } = await supabase.rpc("admin_catalogue_sync_config", { p_enabled: box.querySelector("[data-sync-enabled]").checked, p_interval_minutes: Number(box.querySelector("[data-sync-interval]").value) });
       if (error) throw new Error(error.message);
       showToast("Sync settings saved.", "success");
+    } else if (t.hasAttribute("data-speed-save")) {
+      const { error } = await supabase.rpc("admin_speed_settings", { p_fast_max_minutes: Number(box.querySelector("[data-speed-fast]").value), p_slow_min_minutes: Number(box.querySelector("[data-speed-slow]").value) });
+      if (error) throw new Error(error.message);
+      showToast("Speed thresholds saved.", "success");
     } else if (t.hasAttribute("data-bulk-preview")) {
       const { data, error } = await supabase.rpc("admin_catalogue_reprice", bulkArgs(box, true));
       if (error) throw new Error(error.message);
