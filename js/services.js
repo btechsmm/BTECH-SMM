@@ -1,1050 +1,748 @@
 /**
- * BTECH SMM — Admin Module (Supabase — Phase 2A)
+ * BTECH SMM — Services Module (Supabase — Phase 2A)
  * ----------------------------------------------------------------
- * Backed by real cross-user data, so this checks the signed-in
- * user's `role` (from the `profiles` table) before rendering
- * anything. RLS also independently blocks a non-admin from reading
- * other users' orders/profiles even if this client-side check were
- * bypassed — this check exists for a clean UI message, not as the
- * security boundary itself. The "Admin" nav link is also now hidden
- * for non-admins (see navigation.js) so the panel isn't advertised
- * to accounts that can't use it — but that's a UX nicety on top of,
- * not instead of, the RLS + role check enforcement here.
+ * Fetches the live services catalogue from Supabase once at app
+ * bootstrap (see ServicesService.preload() in app.js) and caches it
+ * in memory so every page — including synchronous helpers like
+ * findService() — can read it without an extra round trip.
  *
- * The Users section reads every row from `profiles` live — the
- * `profiles_select_admin` RLS policy in schema.sql is what actually
- * allows an admin account to see rows other than their own; this
- * module doesn't grant that itself.
- *
- * To make your own account an admin, run in the Supabase SQL editor:
- *   update public.profiles set role = 'admin' where email = 'you@example.com';
+ * IMPORTANT: the bundled catalogue in data/demo-data.js is ONLY ever
+ * used when the browser is genuinely offline (installed-PWA
+ * fallback per sw.js). A real Supabase error while online, or a
+ * genuinely empty `services` table, is NOT masked by silently
+ * swapping in the demo catalogue — doing that previously meant a
+ * misconfigured table or RLS policy would show customers a fake
+ * catalogue with service IDs that don't exist in the live database,
+ * so "Order Now" would work right up until checkout, where
+ * place_order() would fail because the service isn't real. Callers
+ * should check `hasError` / `list().length === 0` and show a proper
+ * error or empty state instead.
  */
 
 import { supabase } from "./supabase.js";
-import { AuthService } from "./auth.js";
-import { ServicesService, ServicesData } from "./services.js";
-import { initLoyaltyAdmin } from "./loyalty-admin.js";
-import { initAmbassadorAdmin } from "./ambassador-admin.js";
-import { initAdminDashboard } from "./admin-dashboard.js";
-import { formatCurrency, formatNumber, formatDate, formatDateTime, escapeHtml, setText, debounce, setButtonLoading, showToast, generateId, friendlyError } from "./utils.js";
+import { SERVICES as FALLBACK_SERVICES, PLATFORMS, CATEGORIES } from "../data/demo-data.js";
+import { formatCurrency, formatNumber, escapeHtml, debounce, initScrollReveal } from "./utils.js";
 
-const STATUS_LABEL = { pending: "Pending", processing: "Processing", completed: "Completed", cancelled: "Cancelled" };
-const PAYMENT_LABEL = { unpaid: "Awaiting payment", paid: "Paid", refunded: "Refunded" };
+let _services = null;
+let _hasError = false;
+let _isOfflineFallback = false;
+let _loading = null; // in-flight preload(), so overlapping callers share ONE request
 
-let _users = [];
-
-function renderRestricted() {
-  const main = document.querySelector("#main .container");
-  if (!main) return;
-  main.innerHTML = `
-    <div class="empty-state">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M12 3l7 3v6c0 4.5-3 8-7 9-4-1-7-4.5-7-9V6l7-3z"/></svg>
-      <h3>Admin access required</h3>
-      <p>Your account doesn't have admin access. Contact an existing admin if you believe this is a mistake.</p>
-      <a href="dashboard" class="btn btn--primary">Back to dashboard</a>
-    </div>`;
+function mapRow(row) {
+  return {
+    id: row.id,
+    platform: row.platform,
+    category: row.category,
+    name: row.name,
+    description: row.description,
+    pricePer1000: Number(row.price_per_1000),
+    min: row.min_quantity,
+    max: row.max_quantity,
+    unit: row.unit || undefined,
+    featured: row.featured,
+  };
 }
 
-function userInitials(name, email) {
-  const source = (name || "").trim() || (email || "U");
-  return source
-    .split(" ")
-    .map((p) => p[0])
-    .filter(Boolean)
-    .slice(0, 2)
-    .join("")
-    .toUpperCase();
+function preload() {
+  if (_services) return Promise.resolve(_services);
+  if (!_loading) _loading = loadServices().finally(() => (_loading = null));
+  return _loading;
 }
 
-function renderUsersTable(rows) {
-  const body = document.querySelector("[data-admin-users-body]");
-  const empty = document.querySelector("[data-admin-users-empty]");
-  const table = body?.closest("table");
-  if (!body) return;
-
-  if (rows.length === 0) {
-    if (table) table.hidden = true;
-    if (empty) empty.hidden = false;
-    return;
-  }
-  if (table) table.hidden = false;
-  if (empty) empty.hidden = true;
-
-  body.innerHTML = rows
-    .map(
-      (u) => `<tr>
-        <td data-label="User">
-          <div style="display:flex;align-items:center;gap:var(--sp-2)">
-            <span class="avatar" style="width:28px;height:28px;font-size:var(--fs-xs)">${userInitials(u.name, u.email)}</span>
-            <span>${escapeHtml(u.name || "—")}</span>
-          </div>
-        </td>
-        <td data-label="Email">${escapeHtml(u.email)}</td>
-        <td data-label="Role"><span class="badge ${u.role === "admin" ? "badge--accent" : ""}">${u.role === "admin" ? "Admin" : "Customer"}</span></td>
-        <td data-label="Joined">${formatDate(u.created_at)}</td>
-      </tr>`
-    )
-    .join("");
-}
-
-function initUsersSearch() {
-  const input = document.querySelector("[data-users-search]");
-  if (!input || input.dataset.wired) return;
-  input.dataset.wired = "true";
-  input.addEventListener(
-    "input",
-    debounce(() => {
-      const query = input.value.trim().toLowerCase();
-      const filtered = !query
-        ? _users
-        : _users.filter((u) => (u.name || "").toLowerCase().includes(query) || (u.email || "").toLowerCase().includes(query));
-      renderUsersTable(filtered);
-    }, 200)
-  );
-}
-
-function requestStatusBadge(status) {
-  const cls = status === "approved" ? "completed" : status === "rejected" ? "cancelled" : "pending";
-  const label = status === "approved" ? "Approved" : status === "rejected" ? "Rejected" : "Pending";
-  return `<span class="badge badge--status badge--${cls}">${label}</span>`;
-}
-
-function renderRequestActionCell(id, isPending) {
-  if (!isPending) return "—";
-  return `
-    <div style="display:flex;gap:6px;flex-wrap:wrap">
-      <button type="button" class="btn btn--secondary btn--sm" data-review-approve="${id}">Approve</button>
-      <button type="button" class="btn btn--secondary btn--sm" data-review-reject="${id}">Reject</button>
-    </div>`;
-}
-
-async function loadCancellations(profileById) {
-  const body = document.querySelector("[data-admin-cancellations-body]");
-  const empty = document.querySelector("[data-admin-cancellations-empty]");
-  const { data, error } = await supabase.from("order_cancellations").select("*").order("requested_at", { ascending: false });
-  const rows = error ? [] : data || [];
-
-  setText("[data-admin-cancellations-count]", String(rows.filter((r) => r.status === "pending").length));
-
-  if (!body) return;
-  const table = body.closest("table");
-  if (rows.length === 0) {
-    if (table) table.hidden = true;
-    if (empty) empty.hidden = false;
-    return;
-  }
-  if (table) table.hidden = false;
-  if (empty) empty.hidden = true;
-
-  body.innerHTML = rows
-    .map(
-      (r) => `<tr data-cancellation-row="${r.id}">
-        <td data-label="Order ID">${escapeHtml(r.order_id)}</td>
-        <td data-label="Customer">${escapeHtml(profileById.get(r.user_id)?.email || "—")}</td>
-        <td data-label="Reason">${escapeHtml(r.reason || "—")}</td>
-        <td data-label="Requested">${formatDateTime(r.requested_at)}</td>
-        <td data-label="Status">${requestStatusBadge(r.status)}</td>
-        <td data-label="Action">${renderRequestActionCell(r.id, r.status === "pending")}</td>
-      </tr>`
-    )
-    .join("");
-
-  body.querySelectorAll("[data-review-approve]").forEach((btn) =>
-    btn.addEventListener("click", () => reviewCancellation(btn.dataset.reviewApprove, true))
-  );
-  body.querySelectorAll("[data-review-reject]").forEach((btn) =>
-    btn.addEventListener("click", () => reviewCancellation(btn.dataset.reviewReject, false))
-  );
-}
-
-async function reviewCancellation(requestId, approve) {
-  let note = "";
-  if (!approve) {
-    note = window.prompt("Optional reason for rejecting this cancellation request:") || "";
-  }
-  const { error } = await supabase.rpc("review_cancellation_request", { p_request_id: requestId, p_approve: approve, p_admin_note: note });
-  if (error) {
-    alert(error.message || "Something went wrong. Please try again.");
-    return;
-  }
-  await initAdminPage();
-}
-
-async function loadRefunds(profileById) {
-  const body = document.querySelector("[data-admin-refunds-body]");
-  const empty = document.querySelector("[data-admin-refunds-empty]");
-  const { data, error } = await supabase.from("refund_requests").select("*").order("requested_at", { ascending: false });
-  const rows = error ? [] : data || [];
-
-  setText("[data-admin-refunds-count]", String(rows.filter((r) => r.status === "pending").length));
-
-  if (!body) return;
-  const table = body.closest("table");
-  if (rows.length === 0) {
-    if (table) table.hidden = true;
-    if (empty) empty.hidden = false;
-    return;
-  }
-  if (table) table.hidden = false;
-  if (empty) empty.hidden = true;
-
-  body.innerHTML = rows
-    .map(
-      (r) => `<tr data-refund-row="${r.id}">
-        <td data-label="Order ID">${escapeHtml(r.order_id)}</td>
-        <td data-label="Customer">${escapeHtml(profileById.get(r.user_id)?.email || "—")}</td>
-        <td data-label="Amount">${formatCurrency(Number(r.amount))}</td>
-        <td data-label="Reason">${escapeHtml(r.reason || "—")}</td>
-        <td data-label="Requested">${formatDateTime(r.requested_at)}</td>
-        <td data-label="Status">${requestStatusBadge(r.status)}</td>
-        <td data-label="Action">${renderRequestActionCell(r.id, r.status === "pending")}</td>
-      </tr>`
-    )
-    .join("");
-
-  body.querySelectorAll("[data-review-approve]").forEach((btn) =>
-    btn.addEventListener("click", () => reviewRefund(btn.dataset.reviewApprove, true))
-  );
-  body.querySelectorAll("[data-review-reject]").forEach((btn) =>
-    btn.addEventListener("click", () => reviewRefund(btn.dataset.reviewReject, false))
-  );
-}
-
-async function reviewRefund(requestId, approve) {
-  let note = "";
-  if (!approve) {
-    note = window.prompt("Optional reason for rejecting this refund request:") || "";
-  }
-  const { error } = await supabase.rpc("review_refund_request", { p_request_id: requestId, p_approve: approve, p_admin_note: note });
-  if (error) {
-    alert(error.message || "Something went wrong. Please try again.");
-    return;
-  }
-  await initAdminPage();
-}
-
-const PROVIDER_NAME = "Delix Gains";
-
-function fmtDateTimeOrDash(iso) {
-  return iso ? formatDateTime(iso) : "—";
-}
-
-async function invokeProvider(action, extra = {}) {
-  const { data, error } = await supabase.functions.invoke("delix-provider", { body: { action, ...extra } });
-
-  // Every expected outcome (success or handled failure) now comes back as
-  // HTTP 200 with { ok, ... } — see the Edge Function's router comment for
-  // why. So `error` here should only ever fire for a genuine network-level
-  // failure: function not deployed, wrong name, CORS blocked, DNS/fetch
-  // failure. Surface real diagnostic detail for that case instead of a
-  // single generic string, since that's exactly the class of failure that
-  // needs a human to actually look at devtools.
-  if (error) {
-    console.error("[provider] network-level invoke failure:", error);
-    const detail = error?.message || error?.name || "no further detail available";
-    throw new Error(
-      `Could not reach the provider function (${detail}). Check that "delix-provider" is deployed under that exact name, and check the browser Network tab / Supabase Edge Function logs for more.`
-    );
-  }
-
-  if (!data?.ok) {
-    throw new Error(data?.error || "The provider function returned an unexpected response.");
-  }
-
-  return data;
-}
-
-function setProviderMessage(text, isError = false) {
-  const el = document.querySelector("[data-provider-message]");
-  if (!el) return;
-  el.textContent = text || "";
-  el.style.color = isError ? "var(--color-error)" : "";
-}
-
-async function loadProviderMappings() {
-  const body = document.querySelector("[data-provider-mappings-body]");
-  const empty = document.querySelector("[data-provider-mappings-empty]");
-  if (!body) return;
-
-  const { data: provider } = await supabase.from("providers").select("id, active").eq("name", PROVIDER_NAME).single();
-  if (!provider) {
-    setProviderMessage(`No "${PROVIDER_NAME}" provider row found — run migration_delix_provider.sql.`, true);
-    return;
-  }
-
-  const { data: mappings } = await supabase
-    .from("provider_services")
-    .select("*, services(name)")
-    .eq("provider_id", provider.id)
-    .not("service_id", "is", null)
-    .order("last_provider_sync", { ascending: false });
-
-  const rows = mappings || [];
-  const table = body.closest("table");
-
-  // Server-computed purchasability per service (migration_delix_order_safety.sql). If the migration is not applied yet
-  // this simply returns nothing and the table behaves exactly as before.
-  const avail = new Map();
-  let availRows = [];
+/**
+ * Fallback only (older database without catalogue_services()): hide services the server says cannot be fulfilled.
+ * The normal path is the catalogue_services() RPC below, which returns ONLY purchasable services, so nothing unavailable
+ * ever reaches the browser. The server still re-checks before any charge.
+ */
+async function applyAvailability(rows) {
   try {
-    const { data: a, error: aerr } = await supabase.rpc("admin_service_availability");
-    if (!aerr && Array.isArray(a)) { availRows = a; a.forEach((x) => avail.set(String(x.service_id), x)); }
-  } catch (_e) { /* optional */ }
-  renderUnpurchasable(table, availRows);
-  loadCatalogueTools().catch(() => {});
-  // Delivery-speed labels (migration_service_speed.sql). Optional: without it the control simply does not appear.
-  const speedMap = new Map();
-  try {
-    const { data: sp, error: sperr } = await supabase.rpc("admin_service_speeds");
-    if (!sperr && Array.isArray(sp)) sp.forEach((x) => speedMap.set(String(x.service_id), x));
-  } catch (_e) { /* optional */ }
-
-  if (rows.length === 0) {
-    if (table) table.hidden = true;
-    if (empty) empty.hidden = false;
-    return;
-  }
-  if (table) table.hidden = false;
-  if (empty) empty.hidden = true;
-
-  body.innerHTML = rows
-    .map((m) => {
-      const av = avail.get(String(m.service_id));
-      const code = av?.status?.code;
-      // "OK" means the server verified this mapping against the last successful Delix catalogue and it is purchasable,
-      // not merely that a record exists. Temporary problems are labelled separately from confirmed removal.
-      const syncBadge = av
-        ? code === "ok" || code === "internal"
-          ? `<span class="badge badge--status badge--completed">OK · verified</span>`
-          : code === "removed_from_provider"
-            ? `<span class="badge badge--status badge--cancelled">Not found on provider</span>`
-            : code === "unverified" || code === "stale"
-              ? `<span class="badge badge--status badge--pending">Needs verification</span>`
-              : `<span class="badge badge--status badge--cancelled">Blocked</span>`
-        : m.provider_sync_ok === true
-          ? `<span class="badge badge--status badge--completed">OK</span>`
-          : m.provider_sync_ok === false
-            ? `<span class="badge badge--status badge--cancelled">Not found on provider</span>`
-            : `<span class="badge badge--status badge--pending">Not yet synced</span>`;
-      const reason = av && av.status && av.status.purchasable === false && av.status.reason ? `<div class="muted" style="font-size:.8rem;margin-top:4px;max-width:280px">${escapeHtml(av.status.reason)}</div>` : "";
-      const spd = speedMap.get(String(m.service_id));
-      const visToggle = spd ? `<label class="muted" style="display:flex;gap:6px;align-items:center;font-size:.8rem;margin-top:6px">Speed label
-        <select data-speed-set="${escapeHtml(String(m.service_id))}" style="font-size:.8rem">
-          ${[["auto", spd.measured_tier ? `Auto (measured: ${spd.measured_tier})` : "Auto (no data: none shown)"], ["fast", "Fast"], ["normal", "Normal"], ["slow", "Slow"], ["none", "Hide label"]].map(([v, t]) => `<option value="${v}" ${(spd.override || "auto") === v ? "selected" : ""}>${escapeHtml(t)}</option>`).join("")}
-        </select></label>` : "";
-      return `<tr>
-        <td data-label="BTECH Service">${escapeHtml(m.services?.name || m.service_id)}</td>
-        <td data-label="Delix Service ID">${escapeHtml(m.provider_service_ref)}</td>
-        <td data-label="Provider Name">${escapeHtml(m.provider_name || "—")}</td>
-        <td data-label="Delix rate (KES)">${m.provider_rate != null ? "KSh " + Number(m.provider_rate).toFixed(4).replace(/\.?0+$/, "") : "—"}</td>
-        <td data-label="Refill / Cancel">${m.provider_refill ? "✓" : "✕"} / ${m.provider_cancel ? "✓" : "✕"}</td>
-        <td data-label="Status">${syncBadge}${reason}${visToggle}</td>
-        <td data-label="Last Synced">${fmtDateTimeOrDash(m.last_provider_sync)}</td>
-        <td data-label="">
-          <div style="display:flex;gap:6px">
-            <button type="button" class="btn btn--secondary btn--sm" data-edit-mapping="${m.id}" data-current-ref="${escapeHtml(m.provider_service_ref)}">Edit</button>
-            <button type="button" class="btn btn--secondary btn--sm" data-unmap="${m.id}">Unmap</button>
-          </div>
-        </td>
-      </tr>`;
-    })
-    .join("");
-
-  body.querySelectorAll("[data-speed-set]").forEach((sel) =>
-    sel.addEventListener("change", async () => {
-      const { error } = await supabase.rpc("admin_set_service_speed", { p_service_id: sel.dataset.speedSet, p_tier: sel.value });
-      if (error) { setProviderMessage(error.message, true); return; }
-      setProviderMessage(sel.value === "auto" ? "Speed label set to automatic (from Delix's measured average)." : "Speed label saved. Syncs never overwrite it.");
-    })
-  );
-
-
-  body.querySelectorAll("[data-edit-mapping]").forEach((btn) =>
-    btn.addEventListener("click", async () => {
-      const next = window.prompt("New Delix service ID for this mapping:", btn.dataset.currentRef);
-      if (!next || next.trim() === "" || next.trim() === btn.dataset.currentRef) return;
-      try {
-        await invokeProvider("update-mapping", { mapping_id: btn.dataset.editMapping, provider_service_ref: next.trim() });
-        await Promise.all([loadProviderMappings(), loadProviderCatalogue()]);
-        setProviderMessage("Mapping updated. Click Sync Services to pull its live rate/details.");
-      } catch (err) {
-        setProviderMessage(err.message, true);
-      }
-    })
-  );
-
-  body.querySelectorAll("[data-unmap]").forEach((btn) =>
-    btn.addEventListener("click", async () => {
-      if (!confirm("Unmap this BTECH service from Delix Gains? The catalogue entry itself is kept, just unlinked.")) return;
-      try {
-        await invokeProvider("unmap-service", { mapping_id: btn.dataset.unmap });
-        await Promise.all([loadProviderMappings(), loadProviderCatalogue()]);
-      } catch (err) {
-        setProviderMessage(err.message, true);
-      }
-    })
-  );
-}
-
-/** Active services that cannot currently be purchased (unmapped, removed at Delix, unverified, ...), with the reason. */
-function renderUnpurchasable(table, availRows) {
-  if (!table) return;
-  let box = document.querySelector("[data-unpurchasable]");
-  if (!box) {
-    box = document.createElement("div");
-    box.setAttribute("data-unpurchasable", "");
-    box.style.marginTop = "1rem";
-    table.insertAdjacentElement("afterend", box);
-  }
-  const bad = (availRows || []).filter((x) => x.active && x.status && x.status.purchasable === false);
-  if (!availRows || availRows.length === 0) { box.innerHTML = ""; return; }
-  if (bad.length === 0) { box.innerHTML = `<p class="muted" style="font-size:.9rem">All active services have a verified fulfilment route.</p>`; return; }
-  box.innerHTML = `<h4 style="margin:0 0 .5rem">Not purchasable right now (${bad.length})</h4>
-    <ul style="margin:0;padding-left:1.1rem;font-size:.88rem">${bad.map((x) => `<li><strong>${escapeHtml(x.name || x.service_id)}</strong> — ${escapeHtml(x.status.reason || x.status.code)}<em>(hidden from customers)</em> <span class="badge badge--status badge--${STATE_TONE[x.state] || "pending"}">${escapeHtml(String(x.state || "").replace(/_/g, " "))}</span></li>`).join("")}</ul>`;
-}
-
-/* ---------------- Catalogue auto-sync tools (admin only; all rules are enforced in the database) ------------------ */
-const fmtKes = (v) => (v == null ? "—" : "KSh " + Number(v).toFixed(4).replace(/\.?0+$/, ""));
-const STATE_TONE = { AVAILABLE: "completed", UNAVAILABLE: "cancelled", PENDING_VERIFICATION: "pending", PROVIDER_ERROR: "cancelled", DISABLED_BY_ADMIN: "cancelled", NEEDS_REVIEW: "pending" };
-const CAT_TONE = { UP_TO_DATE: "completed", SYNCHRONISING: "pending", STALE: "pending", SYNC_FAILED: "cancelled" };
-const HEALTH_TONE = { HEALTHY: "completed", DEGRADED: "pending", OFFLINE: "cancelled", AUTHENTICATION_ERROR: "cancelled", UNKNOWN: "pending" };
-
-async function loadCatalogueTools() {
-  let box = document.querySelector("[data-catalogue-tools]");
-  const table = document.querySelector("[data-provider-mappings-body]")?.closest("table");
-  if (!box) {
-    if (!table) return;
-    box = document.createElement("div");
-    box.setAttribute("data-catalogue-tools", "");
-    box.style.marginTop = "1.25rem";
-    (document.querySelector("[data-unpurchasable]") || table).insertAdjacentElement("afterend", box);
-    box.addEventListener("click", onCatalogueToolsClick);
-    box.addEventListener("change", onCatalogueToolsChange);
-  }
-  const safe = async (name, args) => { try { const { data, error } = await supabase.rpc(name, args); return error ? null : data; } catch (_e) { return null; } };
-  const [review, history, cfg0, health, cstat, spdCfg] = await Promise.all([
-    safe("admin_catalogue_review"), safe("admin_catalogue_sync_history", { p_limit: 5 }), safe("admin_catalogue_sync_config_get"), safe("admin_provider_health"), safe("admin_catalogue_status"), safe("admin_speed_settings_get"),
-  ]);
-  const cfg = cfg0 || (await safe("admin_catalogue_sync_settings_get"));
-  const cfgMin = cfg ? Number(cfg.interval_minutes) || (Number(cfg.interval_hours) || 6) * 60 : 15;
-  if (review === null && history === null) { box.innerHTML = ""; return; } // migration not applied yet
-  const hs = health && health.status;
-  const healthHtml = health ? `<p style="margin:0 0 .75rem"><strong>Provider connection:</strong> <span class="badge badge--status badge--${HEALTH_TONE[hs] || "pending"}">${escapeHtml(String(hs).replace("_", " "))}</span> <span class="muted" style="font-size:.85rem">${escapeHtml(health.why || "")} Last success: ${fmtDateTimeOrDash(health.last_success)} · last catalogue sync: ${fmtDateTimeOrDash(health.last_successful_sync)} · last availability check: ${fmtDateTimeOrDash(health.last_availability_check)} · last order sent: ${fmtDateTimeOrDash(health.last_successful_order)}${health.latency_ms != null ? " · response " + Math.round(Number(health.latency_ms)) + " ms" : ""}</span></p>` : "";
-  const st = cstat && cstat.states ? cstat.states : null;
-  const catHtml = cstat ? `<p style="margin:0 0 .75rem"><strong>Catalogue:</strong> <span class="badge badge--status badge--${CAT_TONE[cstat.catalogue] || "pending"}">${escapeHtml(String(cstat.catalogue).replace(/_/g, " "))}</span> <span class="muted" style="font-size:.85rem">Last successful sync: ${fmtDateTimeOrDash(cstat.last_successful_sync)}${st ? " · " + Number(st.AVAILABLE || 0) + " available · " + Number(st.UNAVAILABLE || 0) + " unavailable · " + Number(st.PENDING_VERIFICATION || 0) + " pending · " + Number(st.PROVIDER_ERROR || 0) + " provider error · " + Number(st.NEEDS_REVIEW || 0) + " needs review · " + Number(st.DISABLED_BY_ADMIN || 0) + " disabled by admin" : ""}</span>${(cstat.latest_errors || []).length ? `<br><span class="muted" style="font-size:.8rem">Latest sync problems: ${cstat.latest_errors.map((e) => fmtDateTimeOrDash(e.at) + " " + escapeHtml(e.code || e.status)).join(" · ")}</span>` : ""}</p>` : "";
-  const rev = (review || []).map((r) => `<tr data-review-row="${escapeHtml(r.provider_ref)}">
-      <td data-label="Provider service">${escapeHtml(r.name || "—")}<div class="muted" style="font-size:.78rem">#${escapeHtml(r.provider_ref)} · ${escapeHtml(r.provider_category || "")}${r.provider_type ? " · " + escapeHtml(r.provider_type) : ""}</div></td>
-      <td data-label="Why">${escapeHtml(r.reason || "")}</td>
-      <td data-label="Cost → price">${fmtKes(r.provider_cost)} → ${r.suggested_price != null ? fmtKes(r.suggested_price) : "—"}</td>
-      <td data-label=""><div style="display:flex;gap:6px"><button type="button" class="btn btn--secondary btn--sm" data-review-approve="${escapeHtml(r.provider_ref)}" data-platform="${escapeHtml(r.platform || "")}" data-category="${escapeHtml(r.category || "")}" data-name="${escapeHtml(r.name || "")}">Publish…</button><button type="button" class="btn btn--secondary btn--sm" data-review-dismiss="${escapeHtml(r.provider_ref)}">Dismiss</button></div></td></tr>`).join("");
-  const hist = (history || []).map((h) => `<tr><td data-label="Started">${fmtDateTimeOrDash(h.started_at)}</td><td data-label="Run">${escapeHtml(h.trigger)}</td><td data-label="Result"><span class="badge badge--status badge--${h.status === "success" ? "completed" : h.status === "running" ? "pending" : "cancelled"}">${escapeHtml(h.status)}</span>${h.error_code ? ` <span class="muted">${escapeHtml(h.error_code)}</span>` : ""}</td>
-      <td data-label="Counts" class="muted" style="font-size:.85rem">${h.retrieved ?? "—"} received · ${h.imported ?? 0} imported · ${h.updated ?? 0} updated · ${h.unchanged ?? 0} unchanged · ${h.skipped ?? 0} skipped · ${h.needs_review ?? 0} review · ${h.unavailable ?? 0} unavailable · ${h.errors ?? 0} errors</td></tr>`).join("");
-  box.innerHTML = `${healthHtml}${catHtml}
-    <details ${review && review.length ? "open" : ""} style="margin-bottom:.75rem"><summary><strong>Needs review (${(review || []).length})</strong> <span class="muted">services the sync would not publish automatically</span></summary>
-      ${rev ? `<div class="table-card"><table class="data-table"><thead><tr><th>Provider service</th><th>Why</th><th>Cost → price (+30%)</th><th></th></tr></thead><tbody>${rev}</tbody></table></div>` : `<p class="muted">Nothing is waiting for review.</p>`}</details>
-    <details style="margin-bottom:.75rem"><summary><strong>Sync history</strong></summary>
-      ${hist ? `<div class="table-card"><table class="data-table"><thead><tr><th>Started</th><th>Run</th><th>Result</th><th>Counts</th></tr></thead><tbody>${hist}</tbody></table></div>` : `<p class="muted">No syncs recorded yet.</p>`}</details>
-    ${spdCfg ? `<details style="margin-bottom:.75rem"><summary><strong>Delivery speed labels</strong></summary>
-      <div style="display:flex;flex-wrap:wrap;gap:.75rem;align-items:center;margin:.5rem 0">
-        <label>Fast = up to <input type="number" min="1" value="${Number(spdCfg.fast_max_minutes)}" data-speed-fast style="width:5rem"> min per 1,000</label>
-        <label>Slow = more than <input type="number" min="2" value="${Number(spdCfg.slow_min_minutes)}" data-speed-slow style="width:5rem"> min per 1,000</label>
-        <button type="button" class="btn btn--secondary btn--sm" data-speed-save>Save</button>
-        <span class="muted" style="font-size:.8rem">Labels come from the provider's measured average delivery time. Services without a measurement show no label unless you set one on the mapping row.</span></div></details>` : ""}
-    <details style="margin-bottom:.75rem"><summary><strong>Automatic sync &amp; pricing</strong></summary>
-      <div style="display:flex;flex-wrap:wrap;gap:.75rem;align-items:center;margin:.5rem 0">
-        <label style="display:flex;gap:6px;align-items:center"><input type="checkbox" data-sync-enabled ${cfg && cfg.enabled ? "checked" : ""}> Scheduled sync enabled</label>
-        <label>every <input type="number" min="5" max="10080" value="${cfgMin}" data-sync-interval style="width:5rem"> minutes (minimum 5)</label>
-        <button type="button" class="btn btn--secondary btn--sm" data-sync-save>Save</button>
-        <span class="muted" style="font-size:.8rem">A schedule also needs the CATALOGUE_AUTOSYNC secret and a scheduler call (see the migration notes). Manual sync always works.</span></div>
-      <div style="display:flex;flex-wrap:wrap;gap:.5rem;align-items:center;margin:.75rem 0 .25rem">
-        <strong>Bulk price:</strong>
-        <select data-bulk-scope><option value="new">Imported services never hand-edited</option><option value="platform">A platform</option><option value="category">A platform + category</option></select>
-        <input data-bulk-platform placeholder="platform e.g. instagram" style="width:11rem"><input data-bulk-category placeholder="category (optional)" style="width:11rem">
-        <label>cost + <input type="number" min="0" max="500" value="30" data-bulk-percent style="width:4rem"> %</label>
-        <label style="display:flex;gap:6px;align-items:center"><input type="checkbox" data-bulk-manual> also overwrite hand-edited prices</label>
-        <button type="button" class="btn btn--secondary btn--sm" data-bulk-preview>Preview</button>
-        <button type="button" class="btn btn--primary btn--sm" data-bulk-apply disabled>Apply</button></div>
-      <div class="muted" data-bulk-result style="font-size:.85rem"></div></details>`;
-}
-
-function bulkArgs(box, dry) {
-  const scope = box.querySelector("[data-bulk-scope]").value;
-  return { p_scope: scope, p_service_ids: null, p_platform: box.querySelector("[data-bulk-platform]").value.trim().toLowerCase() || null,
-    p_category: box.querySelector("[data-bulk-category]").value.trim() || null, p_percent: Number(box.querySelector("[data-bulk-percent]").value),
-    p_include_manual: box.querySelector("[data-bulk-manual]").checked, p_dry_run: dry };
-}
-
-async function onCatalogueToolsClick(e) {
-  const box = e.currentTarget;
-  const t = e.target.closest("button");
-  if (!t) return;
-  try {
-    if (t.hasAttribute("data-review-approve")) {
-      const platform = (window.prompt("Platform id (facebook, instagram, tiktok, youtube, whatsapp or x):", t.dataset.platform || "") || "").trim().toLowerCase();
-      if (!platform) return;
-      const category = (window.prompt("Category id (lowercase, dashes), e.g. instagram-followers:", t.dataset.category || `${platform}-`) || "").trim().toLowerCase();
-      if (!category) return;
-      const name = (window.prompt("Service name shown to customers (provider name is never shown):", t.dataset.name || "") || "").trim();
-      const { data, error } = await supabase.rpc("admin_catalogue_review_approve", { p_ref: t.dataset.reviewApprove, p_platform: platform, p_category: category, p_name: name || null });
-      if (error || !data?.ok) throw new Error(error?.message || `Not published (${data?.reason || "unknown"}).`);
-      showToast("Service published at cost + 30%.", "success");
-      _adminServices = await loadAdminServices(); renderAdminServicesTable();
-    } else if (t.hasAttribute("data-review-dismiss")) {
-      if (!confirm("Dismiss this provider service? It will not be offered for import again.")) return;
-      const { data, error } = await supabase.rpc("admin_catalogue_review_dismiss", { p_ref: t.dataset.reviewDismiss });
-      if (error || !data?.ok) throw new Error(error?.message || "Could not dismiss.");
-    } else if (t.hasAttribute("data-sync-save")) {
-      const { error } = await supabase.rpc("admin_catalogue_sync_config", { p_enabled: box.querySelector("[data-sync-enabled]").checked, p_interval_minutes: Number(box.querySelector("[data-sync-interval]").value) });
-      if (error) throw new Error(error.message);
-      showToast("Sync settings saved.", "success");
-    } else if (t.hasAttribute("data-speed-save")) {
-      const { error } = await supabase.rpc("admin_speed_settings", { p_fast_max_minutes: Number(box.querySelector("[data-speed-fast]").value), p_slow_min_minutes: Number(box.querySelector("[data-speed-slow]").value) });
-      if (error) throw new Error(error.message);
-      showToast("Speed thresholds saved.", "success");
-    } else if (t.hasAttribute("data-bulk-preview")) {
-      const { data, error } = await supabase.rpc("admin_catalogue_reprice", bulkArgs(box, true));
-      if (error) throw new Error(error.message);
-      box.querySelector("[data-bulk-result]").textContent = `${data.would_change} service(s) would change, ${data.skipped_hand_edited} hand-edited kept, ${data.skipped_no_single_cost} without a single provider cost skipped.` + (data.sample?.length ? " e.g. " + data.sample.map((x) => `${x.name}: ${x.old} → ${x.new}`).join("; ") : "");
-      box.querySelector("[data-bulk-apply]").disabled = data.would_change === 0;
-      return;
-    } else if (t.hasAttribute("data-bulk-apply")) {
-      if (!confirm("Apply this price change now? Each change is recorded in the audit log.")) return;
-      const { data, error } = await supabase.rpc("admin_catalogue_reprice", bulkArgs(box, false));
-      if (error) throw new Error(error.message);
-      showToast(`${data.would_change} price(s) updated.`, "success");
-      _adminServices = await loadAdminServices(); renderAdminServicesTable();
-    } else return;
-    await loadCatalogueTools();
-  } catch (err) {
-    showToast(err.message || "Something went wrong.", "error", 6000);
-  }
-}
-function onCatalogueToolsChange(e) {
-  // Any change to the bulk-pricing inputs invalidates the previewed numbers: preview again before applying.
-  if (e.target.closest("[data-bulk-scope],[data-bulk-platform],[data-bulk-category],[data-bulk-percent],[data-bulk-manual]")) {
-    const b = e.currentTarget.querySelector("[data-bulk-apply]"); if (b) b.disabled = true;
+    const { data, error } = await supabase.rpc("catalogue_unavailable");
+    if (error || !Array.isArray(data)) return rows;
+    const off = new Set(data.map((x) => String(x.id)));
+    return rows.filter((r) => !off.has(String(r.id)));
+  } catch (_e) {
+    return rows;
   }
 }
 
-function populateMapServiceSelect(services) {
-  const select = document.querySelector("#map-service-select");
-  if (!select) return;
-  select.innerHTML = services.map((s) => `<option value="${s.id}">${escapeHtml(s.name)}</option>`).join("");
-}
-
-const CONNECTION_STATUS_LABEL = {
-  connected: "Connected",
-  unavailable: "Provider unavailable",
-  invalid_credentials: "Invalid provider credentials",
-  timeout: "Timed out",
-  config_missing: "Configuration missing",
-};
-
-function renderProviderStatus(result) {
-  const label = result.connected ? "Connected" : CONNECTION_STATUS_LABEL[result.status] || "Failed";
-  setText("[data-provider-connection]", label);
-  setText("[data-provider-services-status]", result.servicesOk ? `Retrieved (${result.servicesCount})` : "Failed");
-  setText("[data-provider-balance-value]", result.balance ? `${Number(result.balance.balance).toFixed(2)} ${result.balance.currency}` : "—");
-  setText("[data-provider-checked-at]", fmtDateTimeOrDash(result.checkedAt));
-  if (result.error) setProviderMessage(result.error, true);
-  else setProviderMessage("");
-}
-
-async function loadProviderStoredStatus() {
-  const { data } = await supabase.from("site_settings").select("value, updated_at").eq("key", "delix_connection_status").single();
-  if (data?.value) {
-    renderProviderStatus({ ...data.value, checkedAt: data.value.checked_at || data.updated_at });
-  }
-}
-
-const CATALOGUE_PAGE_SIZE = 20;
-let _cataloguePage = 0;
-let _catalogueSearch = "";
-
-async function loadProviderCatalogue() {
-  const body = document.querySelector("[data-provider-catalogue-body]");
-  const empty = document.querySelector("[data-provider-catalogue-empty]");
-  const pageLabel = document.querySelector("[data-catalogue-page-label]");
-  if (!body) return;
-
-  const { data: provider } = await supabase.from("providers").select("id").eq("name", PROVIDER_NAME).single();
-  if (!provider) return;
-
-  let query = supabase
-    .from("provider_services")
-    .select("*, services(name)", { count: "exact" })
-    .eq("provider_id", provider.id);
-
-  if (_catalogueSearch.trim()) {
-    const q = _catalogueSearch.trim();
-    query = query.or(`provider_name.ilike.%${q}%,provider_category.ilike.%${q}%,provider_service_ref.ilike.%${q}%`);
-  }
-
-  const from = _cataloguePage * CATALOGUE_PAGE_SIZE;
-  const to = from + CATALOGUE_PAGE_SIZE - 1;
-  const { data: rows, count, error } = await query.order("provider_name", { ascending: true }).range(from, to);
-
-  const table = body.closest("table");
-  if (error || !rows || rows.length === 0) {
-    if (table) table.hidden = true;
-    if (empty) {
-      empty.hidden = false;
-      empty.querySelector("p").textContent = _catalogueSearch.trim()
-        ? "No catalogue services match your search."
-        : "No provider catalogue yet — click Sync Services to import it from Delix.";
-    }
-    if (pageLabel) pageLabel.textContent = "";
-    return;
-  }
-  if (table) table.hidden = false;
-  if (empty) empty.hidden = true;
-
-  body.innerHTML = rows
-    .map((r) => {
-      const mappedLabel = r.services?.name
-        ? `<span class="badge badge--status badge--completed">${escapeHtml(r.services.name)}</span>`
-        : `<span class="badge badge--status badge--pending">Not mapped</span>`;
-      const availLabel = r.provider_sync_ok === false ? `<span class="badge badge--status badge--cancelled">Unavailable</span>` : "";
-      return `<tr>
-        <td data-label="Delix ID">${escapeHtml(r.provider_service_ref)}</td>
-        <td data-label="Name"><span class="truncate">${escapeHtml(r.provider_name || "—")}</span></td>
-        <td data-label="Category"><span class="truncate">${escapeHtml(r.provider_category || "—")}</span></td>
-        <td data-label="Delix rate (KES)">${r.provider_rate != null ? "KSh " + Number(r.provider_rate).toFixed(4).replace(/\.?0+$/, "") : "—"}</td>
-        <td data-label="Min–Max">${r.provider_min ?? "—"}–${r.provider_max ?? "—"}</td>
-        <td data-label="Mapped">${mappedLabel} ${availLabel}</td>
-        <td data-label="">${r.service_id
-          ? ""
-          : `<button type="button" class="btn btn--secondary btn--sm" data-catalogue-map="${r.provider_service_ref}">Map…</button>`
-        }</td>
-      </tr>`;
-    })
-    .join("");
-
-  const totalPages = Math.max(1, Math.ceil((count || 0) / CATALOGUE_PAGE_SIZE));
-  if (pageLabel) pageLabel.textContent = `Page ${_cataloguePage + 1} of ${totalPages} (${count} total)`;
-  document.querySelector("[data-catalogue-prev]")?.toggleAttribute("disabled", _cataloguePage === 0);
-  document.querySelector("[data-catalogue-next]")?.toggleAttribute("disabled", _cataloguePage + 1 >= totalPages);
-
-  body.querySelectorAll("[data-catalogue-map]").forEach((btn) =>
-    btn.addEventListener("click", async () => {
-      const select = document.querySelector("#map-service-select");
-      const btechServiceId = select?.value;
-      if (!btechServiceId) {
-        setProviderMessage("Choose a BTECH service in the Map Service form below first, then click Map… again.", true);
-        return;
-      }
-      try {
-        await invokeProvider("map-service", { service_id: btechServiceId, provider_service_ref: btn.dataset.catalogueMap });
-        setProviderMessage("Mapped.");
-        await Promise.all([loadProviderMappings(), loadProviderCatalogue()]);
-      } catch (err) {
-        setProviderMessage(err.message, true);
-      }
-    })
-  );
-}
-
-function initProviderCatalogueControls() {
-  const searchInput = document.querySelector("[data-catalogue-search]");
-  searchInput?.addEventListener(
-    "input",
-    debounce(() => {
-      _catalogueSearch = searchInput.value;
-      _cataloguePage = 0;
-      loadProviderCatalogue();
-    }, 250)
-  );
-  document.querySelector("[data-catalogue-prev]")?.addEventListener("click", () => {
-    if (_cataloguePage > 0) {
-      _cataloguePage--;
-      loadProviderCatalogue();
-    }
-  });
-  document.querySelector("[data-catalogue-next]")?.addEventListener("click", () => {
-    _cataloguePage++;
-    loadProviderCatalogue();
-  });
-}
-
-function initProviderSection(services) {
-  populateMapServiceSelect(services);
-  loadProviderMappings();
-  loadProviderStoredStatus();
-  loadProviderCatalogue();
-  initProviderCatalogueControls();
-
-  document.querySelector("[data-provider-test]")?.addEventListener("click", async (e) => {
-    setButtonLoading(e.currentTarget, true, "Testing…");
-    setProviderMessage("");
-    try {
-      const result = await invokeProvider("test-connection");
-      renderProviderStatus(result);
-    } catch (err) {
-      setProviderMessage(err.message, true);
-    }
-    setButtonLoading(e.currentTarget, false);
-  });
-
-  document.querySelector("[data-provider-balance]")?.addEventListener("click", async (e) => {
-    setButtonLoading(e.currentTarget, true, "Checking…");
-    setProviderMessage("");
-    try {
-      const { balance, checkedAt } = await invokeProvider("check-balance");
-      setText("[data-provider-balance-value]", `${Number(balance.balance).toFixed(2)} ${balance.currency}`);
-      setText("[data-provider-checked-at]", fmtDateTimeOrDash(checkedAt));
-    } catch (err) {
-      setProviderMessage(err.message, true);
-    }
-    setButtonLoading(e.currentTarget, false);
-  });
-
-  const syncBtn = document.querySelector("[data-provider-sync]");
-  if (syncBtn) syncBtn.textContent = "Sync Provider Services";
-  syncBtn?.addEventListener("click", async (e) => {
-    const btn = e.currentTarget;
-    if (btn.disabled) return;   // one sync at a time (the server also refuses a second concurrent one)
-    setButtonLoading(btn, true, "Syncing…");
-    setProviderMessage("");
-    try {
-      const result = await invokeProvider("sync-catalogue");
-      if (result.suspicious) {
-        setProviderMessage(`${result.note} (Received ${result.received}.) No mappings or availability flags were changed.`, true);
-        await loadProviderMappings();
-        return;
-      }
-      setProviderMessage(
-        `Received ${result.received} service(s) from Delix — ${result.created} new, ${result.updated} updated, ${result.unchanged} unchanged, ` +
-        `${result.unavailable} no longer offered${result.failed ? `, ${result.failed} failed to save` : ""}. ` +
-        `Catalogue: ${result.imported ?? 0} new service(s) imported, ${result.needs_review ?? 0} need review, ${result.skipped ?? 0} not for BTECH platforms.`
-      );
-      await loadProviderMappings();
-      await loadProviderCatalogue();
-      _adminServices = await loadAdminServices();
-      renderAdminServicesTable();
-    } catch (err) {
-      setProviderMessage(err.message, true);
-    } finally {
-      setButtonLoading(btn, false);
-    }
-  });
-
-  document.querySelector("[data-provider-map-form]")?.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const form = e.currentTarget;
-    const submitBtn = form.querySelector("[type=submit]");
-    const service_id = form.querySelector("#map-service-select").value;
-    const provider_service_ref = form.querySelector("#map-provider-ref").value.trim();
-    if (!provider_service_ref) {
-      setProviderMessage("Type a Delix service ID, or use \"Map…\" directly from the catalogue table above.", true);
-      return;
-    }
-    setButtonLoading(submitBtn, true, "Mapping…");
-    setProviderMessage("");
-    try {
-      await invokeProvider("map-service", { service_id, provider_service_ref });
-      form.reset();
-      await Promise.all([loadProviderMappings(), loadProviderCatalogue()]);
-      setProviderMessage("Mapped. Click Sync Services to pull its live rate/details.");
-    } catch (err) {
-      setProviderMessage(err.message, true);
-    }
-    setButtonLoading(submitBtn, false);
-  });
-}
-
-export async function initAdminPage() {
-  const user = AuthService.getCurrentUser();
-  if (!user || user.role !== "admin") {
-    renderRestricted();
-    return;
-  }
-
-  await ServicesService.preload();
-  const services = ServicesService.list();
-
-  const [{ data: orders }, { data: tickets }, { data: profiles, error: profilesError }] = await Promise.all([
-    supabase.from("orders").select("*").order("created_at", { ascending: false }),
-    supabase.from("support_tickets").select("id").in("status", ["open", "in_progress", "awaiting_customer"]),
-    supabase.from("profiles").select("*").order("created_at", { ascending: false }),
-  ]);
-
-  const orderList = orders || [];
-  // Revenue only counts orders that have actually been paid for. Until
-  // M-Pesa (Phase 5) is connected, every order is created with
-  // payment_status = 'unpaid', so this will correctly read KSh 0 rather
-  // than inventing revenue out of unpaid orders.
-  const revenue = orderList.filter((o) => o.payment_status === "paid").reduce((sum, o) => sum + Number(o.amount), 0);
-  const pending = orderList.filter((o) => o.status === "pending").length;
-  const completed = orderList.filter((o) => o.status === "completed").length;
-
-  _users = profiles || [];
-  const profileById = new Map(_users.map((p) => [p.id, p]));
-
-  setText("[data-admin-users]", String(_users.length));
-  setText("[data-admin-orders]", String(orderList.length));
-  setText("[data-admin-revenue]", formatCurrency(revenue));
-  setText("[data-admin-pending]", String(pending));
-  setText("[data-admin-completed]", String(completed));
-  setText("[data-admin-services]", String(services.length));
-  setText("[data-admin-tickets]", String((tickets || []).length));
-
-  const errorBox = document.querySelector("[data-admin-users-error]");
-  if (profilesError) {
-    console.error("Unable to load users:", profilesError.message || profilesError);
-    document.querySelector("[data-admin-users-body]")?.closest("table")?.setAttribute("hidden", "");
-    document.querySelector("[data-admin-users-empty]")?.setAttribute("hidden", "");
-    if (errorBox) errorBox.hidden = false;
-  } else {
-    if (errorBox) errorBox.hidden = true;
-    renderUsersTable(_users);
-    initUsersSearch();
-  }
-
-  initAdminDashboard({ orders: orderList, profiles: _users }).catch((err) => console.error("Admin dashboard analytics failed:", err));
-
-  await Promise.all([loadCancellations(profileById), loadRefunds(profileById)]);
-  initProviderSection(services);
-
-  const ordersBody = document.querySelector("[data-admin-orders-body]");
-  if (ordersBody) {
-    ordersBody.innerHTML = orderList
-      .slice(0, 8)
-      .map((o) => {
-        const service = services.find((s) => s.id === o.service_id);
-        const paymentStatus = o.payment_status || "unpaid";
-        const paymentCls = paymentStatus === "paid" ? "completed" : paymentStatus === "refunded" ? "cancelled" : "pending";
-        const cust = profileById.get(o.user_id);
-        return `<tr>
-          <td data-label="Order ID">${o.id}</td>
-          <td data-label="Customer">${escapeHtml(cust?.name || cust?.email || "—")}</td>
-          <td data-label="Service">${escapeHtml(service?.name || "—")}</td>
-          <td data-label="Amount">${formatCurrency(Number(o.amount))}</td>
-          <td data-label="Payment"><span class="badge badge--status badge--${paymentCls}">${PAYMENT_LABEL[paymentStatus] || paymentStatus}</span></td>
-          <td data-label="Status"><span class="badge badge--status badge--${o.status}">${STATUS_LABEL[o.status]}</span></td>
-          <td data-label="Provider">${o.provider_status ? `<span class="badge">${escapeHtml(o.provider_status)}</span>` : "—"}</td>
-          <td data-label="Date">${formatDateTime(o.created_at)}</td>
-        </tr>`;
-      })
-      .join("");
-  }
-
-  await initServicesManagement();
-  // Independent panels: one failing to load must not take the other down.
-  await Promise.all([
-    initLoyaltyAdmin().catch((err) => console.error("Loyalty admin failed to load:", err)),
-    import("./support-admin.js").then((m) => m.initSupportAdmin()).catch((err) => {
-      console.error("Support admin failed to load:", err);
-      const box = document.querySelector("[data-support-admin]");
-      if (box) box.innerHTML = `<div class="panel__body panel__body--padded"><p class="muted">Unable to load Customer Service &amp; Support right now. Please refresh and try again.</p></div>`;
-    }),
-    // Cyber Defense: hidden unless the server confirms a security administrator; failures stay silent.
-    import("./cyber-defense.js").then((m) => m.initCyberDefense()).catch((err) => console.warn("Cyber Defense unavailable:", err && err.message)),
-    initAmbassadorAdmin().catch((err) => {
-      console.error("Ambassador admin failed to load:", err);
-      const box = document.querySelector("[data-ambassador-admin]");
-      if (box) box.innerHTML = `<div class="panel__body panel__body--padded"><p class="muted">Unable to load Ambassador Management right now. Please refresh and try again.</p></div>`;
-    }),
-  ]);
-}
-
-let _adminServices = [];
-let _adminServicesSearch = "";
-
-async function loadAdminServices() {
+/** Public catalogue straight from the database's purchasable-only list; falls back to the table query if the RPC is absent. */
+async function fetchCatalogueRows() {
+  const rpc = await supabase.rpc("catalogue_services");
+  if (!rpc.error && Array.isArray(rpc.data)) return { rows: rpc.data, filtered: true };
   const { data, error } = await supabase
     .from("services")
-    .select("*, provider_services(provider_rate, provider_currency, provider_name, provider_service_ref)")
+    .select("*")
+    .eq("active", true)
+    .eq("visible", true)
     .order("display_order", { ascending: true })
-    .order("name", { ascending: true });
-  if (error) {
-    console.error("Unable to load services for admin:", error.message || error);
-    return [];
-  }
-  // Admin-only pricing facts (provider cost, margin, imported/hand-edited price). Optional: without the migration the list
-  // simply shows what it showed before.
-  try {
-    const { data: pr, error: perr } = await supabase.rpc("admin_service_pricing");
-    if (!perr && Array.isArray(pr)) {
-      const m = new Map(pr.map((x) => [String(x.service_id), x]));
-      (data || []).forEach((s) => { s._pricing = m.get(String(s.id)) || null; });
-    }
-  } catch (_e) { /* optional */ }
-  return data || [];
+    .order("featured", { ascending: false });
+  if (error) throw error;
+  return { rows: data || [], filtered: false };
 }
 
-function renderAdminServicesTable() {
-  const body = document.querySelector("[data-admin-services-body]");
-  const empty = document.querySelector("[data-admin-services-empty]");
-  if (!body) return;
+/** Delivery-speed labels (fast / normal / slow) for the public catalogue. Optional: any failure just means no badges. */
+async function loadSpeeds() {
+  try {
+    const { data, error } = await supabase.rpc("catalogue_speeds");
+    if (error || !Array.isArray(data)) return new Map();
+    return new Map(data.filter((x) => ["fast", "normal", "slow"].includes(x.tier)).map((x) => [String(x.service_id), x.tier]));
+  } catch (_e) {
+    return new Map();
+  }
+}
 
-  const q = _adminServicesSearch.trim().toLowerCase();
-  const filtered = !q ? _adminServices : _adminServices.filter((s) => s.name.toLowerCase().includes(q) || s.category.toLowerCase().includes(q) || s.platform.toLowerCase().includes(q));
+const SPEED_LABEL = { fast: "Fast", normal: "Normal", slow: "Slow" };
+const SPEED_LEVEL = { fast: 3, normal: 2, slow: 1 };
+/** Small signal-style meter: three rising bars, filled up to the level, plus the word. Text carries the meaning (not colour alone). */
+function speedMeter(tier) {
+  if (!SPEED_LABEL[tier]) return "";
+  const lvl = SPEED_LEVEL[tier];
+  const bar = (i, h) => `<i class="${i <= lvl ? "on" : ""}" style="height:${h}px"></i>`;
+  return `<div class="speed-meter speed-meter--${tier}" role="img" aria-label="Estimated delivery speed: ${SPEED_LABEL[tier]}" title="Estimated delivery speed, based on recent orders">
+    <span class="speed-meter__bars" aria-hidden="true">${bar(1, 7)}${bar(2, 11)}${bar(3, 15)}</span>
+    <span class="speed-meter__txt"><small>Speed</small><b>${SPEED_LABEL[tier]}</b></span>
+  </div>`;
+}
 
-  const table = body.closest("table");
-  if (filtered.length === 0) {
-    if (table) table.hidden = true;
-    if (empty) empty.hidden = false;
+async function loadServices() {
+  try {
+    const { rows, filtered } = await fetchCatalogueRows();
+    const mapped = rows.map(mapRow);
+    _services = filtered ? mapped : await applyAvailability(mapped);
+    const speeds = await loadSpeeds();
+    if (speeds.size) _services = _services.map((x) => (speeds.has(String(x.id)) ? { ...x, speed: speeds.get(String(x.id)) } : x));
+    _hasError = false;
+  } catch (err) {
+    console.error("Unable to load services from Supabase:", err.message || err);
+    if (typeof navigator !== "undefined" && navigator.onLine === false) {
+      // Genuinely offline (installed PWA) — show the bundled catalogue as a
+      // read-only fallback rather than a blank screen.
+      _services = FALLBACK_SERVICES;
+      _isOfflineFallback = true;
+    } else {
+      // Online but the request failed (bad RLS policy, table missing, etc.)
+      // — surface this as a real error rather than hiding it behind fake data.
+      _services = [];
+      _hasError = true;
+    }
+  }
+  return _services;
+}
+
+function list() {
+  return _services || [];
+}
+
+function hasError() {
+  return _hasError;
+}
+
+function isOfflineFallback() {
+  return _isOfflineFallback;
+}
+
+function platformLabel(id) {
+  const k = pfKey(id);
+  const raw = String(id || "");
+  return PLATFORMS.find((p) => p.id === id || p.id === k)?.label || PLATFORM_NAMES[k] || (raw ? raw.charAt(0).toUpperCase() + raw.slice(1) : "");
+}
+
+function categoryLabel(id) {
+  return CATEGORIES.find((c) => c.id === id)?.label || id;
+}
+
+function findService(id) {
+  return list().find((s) => s.id === id) || null;
+}
+
+// Glyph-only artwork (white, via currentColor) for each platform's circular brand badge. The badge colour
+// comes from .platform-badge--<id> in components.css, so the same artwork works at any size.
+const PLATFORM_ICONS = {
+  tiktok: `<svg viewBox="-12 -12 48 48" fill="currentColor" aria-hidden="true" focusable="false"><g transform="translate(-0.9 -0.9)" fill="#25f4ee"><path d="M12.525.02c1.31-.02 2.61-.01 3.91-.02.08 1.53.63 3.09 1.75 4.17 1.12 1.11 2.7 1.62 4.24 1.79v4.03c-1.44-.05-2.89-.35-4.2-.97-.57-.26-1.1-.59-1.62-.93-.01 2.92.01 5.84-.02 8.75-.08 1.4-.54 2.79-1.35 3.94-1.31 1.92-3.58 3.17-5.91 3.21-1.43.08-2.86-.31-4.08-1.03-2.02-1.19-3.44-3.37-3.65-5.71-.02-.5-.03-1-.01-1.49.18-1.9 1.12-3.72 2.58-4.96 1.66-1.44 3.98-2.13 6.15-1.72.02 1.48-.04 2.96-.04 4.44-.99-.32-2.15-.23-3.02.37-.63.41-1.11 1.04-1.36 1.75-.21.51-.15 1.07-.14 1.61.24 1.64 1.82 3.02 3.5 2.87 1.12-.01 2.19-.66 2.77-1.61.19-.33.4-.67.41-1.06.1-1.79.06-3.57.07-5.36.01-4.03-.01-8.05.02-12.07z"/></g><g transform="translate(0.9 0.9)" fill="#fe2c55"><path d="M12.525.02c1.31-.02 2.61-.01 3.91-.02.08 1.53.63 3.09 1.75 4.17 1.12 1.11 2.7 1.62 4.24 1.79v4.03c-1.44-.05-2.89-.35-4.2-.97-.57-.26-1.1-.59-1.62-.93-.01 2.92.01 5.84-.02 8.75-.08 1.4-.54 2.79-1.35 3.94-1.31 1.92-3.58 3.17-5.91 3.21-1.43.08-2.86-.31-4.08-1.03-2.02-1.19-3.44-3.37-3.65-5.71-.02-.5-.03-1-.01-1.49.18-1.9 1.12-3.72 2.58-4.96 1.66-1.44 3.98-2.13 6.15-1.72.02 1.48-.04 2.96-.04 4.44-.99-.32-2.15-.23-3.02.37-.63.41-1.11 1.04-1.36 1.75-.21.51-.15 1.07-.14 1.61.24 1.64 1.82 3.02 3.5 2.87 1.12-.01 2.19-.66 2.77-1.61.19-.33.4-.67.41-1.06.1-1.79.06-3.57.07-5.36.01-4.03-.01-8.05.02-12.07z"/></g><g fill="#fff"><path d="M12.525.02c1.31-.02 2.61-.01 3.91-.02.08 1.53.63 3.09 1.75 4.17 1.12 1.11 2.7 1.62 4.24 1.79v4.03c-1.44-.05-2.89-.35-4.2-.97-.57-.26-1.1-.59-1.62-.93-.01 2.92.01 5.84-.02 8.75-.08 1.4-.54 2.79-1.35 3.94-1.31 1.92-3.58 3.17-5.91 3.21-1.43.08-2.86-.31-4.08-1.03-2.02-1.19-3.44-3.37-3.65-5.71-.02-.5-.03-1-.01-1.49.18-1.9 1.12-3.72 2.58-4.96 1.66-1.44 3.98-2.13 6.15-1.72.02 1.48-.04 2.96-.04 4.44-.99-.32-2.15-.23-3.02.37-.63.41-1.11 1.04-1.36 1.75-.21.51-.15 1.07-.14 1.61.24 1.64 1.82 3.02 3.5 2.87 1.12-.01 2.19-.66 2.77-1.61.19-.33.4-.67.41-1.06.1-1.79.06-3.57.07-5.36.01-4.03-.01-8.05.02-12.07z"/></g></svg>`,
+  instagram: `<svg viewBox="-4.35 -4.35 32.69 32.69" fill="currentColor" aria-hidden="true" focusable="false"><rect x="3.5" y="3.5" width="17" height="17" rx="5" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="12" cy="12" r="4" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="17.2" cy="6.8" r="1.2"/></svg>`,
+  youtube: `<svg viewBox="-8.69 -8.69 41.38 41.38" fill="currentColor" aria-hidden="true" focusable="false"><path d="M23.498 6.186a3.016 3.016 0 0 0-2.122-2.136C19.505 3.545 12 3.545 12 3.545s-7.505 0-9.377.505A3.017 3.017 0 0 0 .502 6.186C0 8.07 0 12 0 12s0 3.93.502 5.814a3.016 3.016 0 0 0 2.122 2.136c1.871.505 9.376.505 9.376.505s7.505 0 9.377-.505a3.015 3.015 0 0 0 2.122-2.136C24 15.93 24 12 24 12s0-3.93-.502-5.814zM9.545 15.568V8.432L15.818 12l-6.273 3.568z"/></svg>`,
+  facebook: `<svg viewBox="-2.43 -2.68 30.36 30.36" fill="currentColor" aria-hidden="true" focusable="false"><path d="M14 21v-7.5h2.5l.4-3H14V8.4c0-.9.2-1.5 1.5-1.5H17V4.3C16.7 4.2 15.8 4 14.7 4c-2.2 0-3.7 1.3-3.7 3.8v2.7H8.5v3H11V21h3z"/></svg>`,
+  x: `<svg viewBox="-14.09 -14.09 52.17 52.17" fill="currentColor" aria-hidden="true" focusable="false"><path d="M18.901 1.153h3.68l-8.04 9.19L24 22.846h-7.406l-5.8-7.584-6.638 7.584H.474l8.6-9.83L0 1.154h7.594l5.243 6.932ZM17.61 20.644h2.039L6.486 3.24H4.298Z"/></svg>`,
+  telegram: `<svg viewBox="-0.58 0.99 23.27 23.27" fill="currentColor" aria-hidden="true" focusable="false"><path d="M16.906 7.224c.1-.002.321.023.465.14a.506.506 0 0 1 .171.325c.016.093.036.306.02.472-.18 1.898-.962 6.502-1.36 8.627-.168.9-.499 1.201-.82 1.23-.696.065-1.225-.46-1.9-.902-1.056-.693-1.653-1.124-2.678-1.8-1.185-.78-.417-1.21.258-1.91.177-.184 3.247-2.977 3.307-3.23.007-.032.014-.15-.056-.212s-.174-.041-.249-.024c-.106.024-1.793 1.14-5.061 3.345-.48.33-.913.49-1.302.48-.428-.008-1.252-.241-1.865-.44-.752-.245-1.349-.374-1.297-.789.027-.216.325-.437.893-.663 3.498-1.524 5.83-2.529 6.998-3.014 3.332-1.386 4.025-1.627 4.476-1.635z"/></svg>`,
+  // Official WhatsApp glyph (speech bubble + handset). White on the brand green via .platform-badge--whatsapp.
+  whatsapp: `<svg viewBox="-3 -3 30 30" fill="currentColor" aria-hidden="true" focusable="false"><path d="M17.472 14.382c-.297-.149-1.758-.867-2.03-.967-.273-.099-.471-.148-.67.15-.197.297-.767.966-.94 1.164-.173.199-.347.223-.644.075-.297-.15-1.255-.463-2.39-1.475-.883-.788-1.48-1.761-1.653-2.059-.173-.297-.018-.458.13-.606.134-.133.298-.347.446-.52.149-.174.198-.298.298-.497.099-.198.05-.371-.025-.52-.075-.149-.669-1.612-.916-2.207-.242-.579-.487-.5-.669-.51-.173-.008-.371-.01-.57-.01-.198 0-.52.074-.792.372-.272.297-1.04 1.016-1.04 2.479 0 1.462 1.065 2.875 1.213 3.074.149.198 2.096 3.2 5.077 4.487.709.306 1.262.489 1.694.625.712.227 1.36.195 1.871.118.571-.085 1.758-.719 2.006-1.413.248-.694.248-1.289.173-1.413-.074-.124-.272-.198-.57-.347m-5.421 7.403h-.004a9.87 9.87 0 01-5.031-1.378l-.361-.214-3.741.982.998-3.648-.235-.374a9.86 9.86 0 01-1.51-5.26c.001-5.45 4.436-9.884 9.888-9.884 2.64 0 5.122 1.03 6.988 2.898a9.825 9.825 0 012.893 6.994c-.003 5.45-4.437 9.884-9.885 9.884m8.413-18.297A11.815 11.815 0 0012.05 0C5.495 0 .16 5.335.157 11.892c0 2.096.547 4.142 1.588 5.945L.057 24l6.305-1.654a11.882 11.882 0 005.683 1.448h.005c6.554 0 11.89-5.335 11.893-11.893a11.821 11.821 0 00-3.48-8.413Z"/></svg>`,
+  linkedin: `<svg viewBox="-4 -4 32 32" fill="currentColor" aria-hidden="true" focusable="false"><circle cx="6" cy="6" r="2"/><rect x="4" y="9" width="4" height="11"/><path d="M10 9h3.6v1.6c.6-1 1.8-1.9 3.6-1.9 3.2 0 3.8 2.1 3.8 4.8V20h-4v-5.6c0-1.3 0-2.6-1.6-2.6S14 13 14 14.4V20h-4z"/></svg>`,
+  snapchat: `<svg viewBox="-4 -4 32 32" fill="currentColor" aria-hidden="true" focusable="false"><path d="M12 3.5c-3 0-4.6 2.2-4.6 4.8v2.2c-.5.2-1.5.3-1.9.4.1.7 1 .9 1.6 1.1-.4 1-1.2 1.9-2.5 2.3.1.6 1.2.9 2.2 1 .2.5.1 1 .8 1.1.8.1 1.6-.1 2.4.3.6.4 1.3 1.1 2 1.1s1.4-.7 2-1.1c.8-.4 1.6-.2 2.4-.3.7-.1.6-.6.8-1.1 1-.1 2.1-.4 2.2-1-1.3-.4-2.1-1.3-2.5-2.3.6-.2 1.5-.4 1.6-1.1-.4-.1-1.4-.2-1.9-.4V8.3c0-2.6-1.6-4.8-4.6-4.8z"/></svg>`,
+  pinterest: `<svg viewBox="-4 -4 32 32" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M9.5 21l1.8-7.5M9 14.5C7.5 11 9 7 12.5 7c2.5 0 3.8 1.6 3.8 3.5 0 2.5-1.5 4-3.2 4-1 0-1.7-.7-1.5-1.7"/></svg>`,
+};
+
+// Platform ids can arrive in several spellings from the catalogue; normalise for icon/colour lookups.
+const PLATFORM_ALIASES = { twitter: "x", "x-twitter": "x", fb: "facebook", ig: "instagram", yt: "youtube", wa: "whatsapp", tg: "telegram", snap: "snapchat" };
+const PLATFORM_NAMES = { tiktok: "TikTok", instagram: "Instagram", youtube: "YouTube", facebook: "Facebook", x: "X", telegram: "Telegram", whatsapp: "WhatsApp", linkedin: "LinkedIn", snapchat: "Snapchat", pinterest: "Pinterest" };
+try {
+  if (Array.isArray(PLATFORMS) && !PLATFORMS.some((p) => p && p.id === "whatsapp")) PLATFORMS.push({ id: "whatsapp", label: "WhatsApp" });
+} catch { /* frozen list: WhatsApp is still labelled and iconised through PLATFORM_NAMES / PLATFORM_ICONS */ }
+const pfKey = (id) => { const k = String(id || "").toLowerCase().trim(); return PLATFORM_ALIASES[k] || k; };
+const pfAttr = (id) => escapeHtml(pfKey(id));
+
+function platformIcon(id) {
+  const k = pfKey(id);
+  return `<span class="platform-tag__icon platform-badge platform-badge--${pfAttr(k)}" data-platform="${pfAttr(k)}" aria-hidden="true">${PLATFORM_ICONS[k] || ""}</span>`;
+}
+
+/* ------------------------------------------------------------------------------------------------
+   Display formatting. These helpers only change how a stored name is SHOWN. Stored values, ids, prices
+   and provider mappings are never modified, and the original text stays available in a title="" tooltip
+   and in search. Anything the admin adds or edits flows through the same functions automatically.
+   ------------------------------------------------------------------------------------------------ */
+const PICTO_RE = /[\p{Extended_Pictographic}\u{FE0F}\u{200D}\u{20E3}\u2605\u2606\u2713\u2714\u2715\u2716\u27A1\u2B50]/gu;
+const KEEP_UPPER = new Set(["HQ", "HD", "UHD", "VIP", "AI", "API", "UK", "US", "USA", "IG", "FB", "TG", "YT", "TV", "KES", "NFT", "DM", "24H", "24/7", "OG", "LQ", "AAA"]);
+const PLATFORM_PREFIX = /^(facebook|fb|instagram|insta|ig|tiktok|tik tok|tt|youtube|yt|twitter|x|telegram|tg|whatsapp|wa|linkedin|snapchat|pinterest)\b[\s:\-–—|]*/i;
+
+function smartCase(t) {
+  if (!/[a-z]/.test(t) && /[A-Z]/.test(t) && t.length > 3) {
+    return t.toLowerCase().replace(/\b[\p{L}\d][\p{L}\d'/]*/gu, (w) => (KEEP_UPPER.has(w.toUpperCase()) ? w.toUpperCase() : w.charAt(0).toUpperCase() + w.slice(1)));
+  }
+  return t;
+}
+
+function cleanText(raw) {
+  return String(raw == null ? "" : raw)
+    .replace(PICTO_RE, " ")
+    .replace(/[•·▪►▶◆◇■□●○★☆»«~_=*]+/g, " ")
+    .replace(/#\d{3,}\b/g, " ")                       // bare provider ids such as "#4512"
+    .replace(/\b(?:sid|service[\s_-]?id|id)\s*[:#-]?\s*\d{2,}\b/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+const trimEdges = (t) => t.replace(/^[\s\-–—:;,.|/]+|[\s\-–—:;,.|/]+$/g, "").trim();
+
+/** Splits "Followers | Real | Refill 30D [Fast]" into a clean title plus short detail tags. */
+function parseName(raw) {
+  let t = cleanText(raw);
+  const tags = [];
+  t = t.replace(/\[([^\]]{1,28})\]|\(([^)]{1,28})\)/g, (_, a, b) => { const v = trimEdges(a || b || ""); if (v) tags.push(v); return " "; });
+  const parts = t.split(/\s*\|\s*/).map(trimEdges).filter(Boolean);
+  let title = parts.shift() || trimEdges(t);
+  parts.forEach((x) => { if (x.length <= 28) tags.push(x); else title += " " + x; });
+  const seen = new Set();
+  const uniq = tags.map((x) => smartCase(x)).filter((x) => { const k = x.toLowerCase(); if (seen.has(k) || k === title.toLowerCase()) return false; seen.add(k); return true; });
+  return { title: smartCase(trimEdges(title.replace(/\s+/g, " "))), tags: uniq.slice(0, 4) };
+}
+
+function stripPlatformPrefix(title, platformId) {
+  const m = title.match(PLATFORM_PREFIX);
+  if (!m) return title;
+  const rest = title.slice(m[0].length).trim();
+  const named = pfKey(m[1]) === pfKey(platformId) || !platformId;
+  return rest.length >= 3 && named ? rest.charAt(0).toUpperCase() + rest.slice(1) : title;
+}
+
+function prettySlug(v) {
+  const t = String(v || "");
+  return /^[a-z0-9]+([-_][a-z0-9]+)+$/.test(t) ? t.replace(/[-_]+/g, " ").replace(/\b[a-z]/g, (c) => c.toUpperCase()) : t;
+}
+function displayCategory(id, platformId) {
+  const label = parseName(prettySlug(categoryLabel(id))).title || String(id || "");
+  return stripPlatformPrefix(label, platformId) || label;
+}
+function displayService(svc) {
+  const { title, tags } = parseName(svc.name);
+  return { title: stripPlatformPrefix(title, svc.platform) || title || String(svc.name || ""), tags };
+}
+const clip = (t, n) => (t.length > n ? t.slice(0, n - 1).trimEnd() + "…" : t);
+function displayDescription(raw) {
+  return clip(cleanText(String(raw || "").replace(/[\r\n]+/g, ". ").replace(/\.\s*\./g, ".")), 400);
+}
+
+// Small neutral glyphs for service types, picked from the (live) category name. Purely decorative.
+const KIND_ICONS = {
+  people: "M16 11a3 3 0 100-6 3 3 0 000 6zM8 11a3 3 0 100-6 3 3 0 000 6zM3 20c0-3 2.5-5 5-5s5 2 5 5M13 15c.7-.3 1.4-.5 2.2-.5 2.600 0 5 1.800 5 5.5",
+  heart: "M12 20s-7-4.5-7-10a4 4 0 017-2.5A4 4 0 0119 10c0 5.5-7 10-7 10z",
+  eye: "M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12zM12 15a3 3 0 100-6 3 3 0 000 6z",
+  chat: "M4 5h16v11H9l-5 4z",
+  share: "M18 8a3 3 0 100-6 3 3 0 000 6zM6 15a3 3 0 100-6 3 3 0 000 6zM18 22a3 3 0 100-6 3 3 0 000 6zM8.600 13.500l6.800 4M15.400 6.500l-6.800 4",
+  save: "M6 3h12v18l-6-4-6 4z",
+  play: "M6 4l14 8-14 8z",
+  star: "M12 3l2.8 5.7 6.2.9-4.5 4.400 1.1 6.2L12 17.200 6.400 20.200l1.1-6.2L3 9.600l6.2-.9z",
+  bolt: "M13 2L4 14h7l-1 8 9-12h-7z",
+};
+function kindIcon(label) {
+  const t = String(label || "").toLowerCase();
+  const k = /follow|subscri|member|fan|friend|audience|group|channel/.test(t) ? "people"
+    : /like|react|love|heart|vote|poll/.test(t) ? "heart"
+    : /view|impress|reach|watch|visit|traffic/.test(t) ? "eye"
+    : /comment|repl|message|dm|mention/.test(t) ? "chat"
+    : /share|repost|retweet|forward/.test(t) ? "share"
+    : /save|bookmark|favou?rite/.test(t) ? "save"
+    : /live|stream|play|listen|story|reel|video/.test(t) ? "play"
+    : /review|rating|rate|star/.test(t) ? "star" : "bolt";
+  return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="${KIND_ICONS[k]}"/></svg>`;
+}
+
+function serviceCard(svc) {
+  const unit = svc.unit ? svc.unit : "1,000";
+  const { title, tags } = displayService(svc);
+  const desc = displayDescription(svc.description);
+  return `
+  <article class="service-card" data-reveal data-platform="${pfAttr(svc.platform)}" data-category="${escapeHtml(svc.category)}">
+    <div class="service-card__top">
+      <span class="platform-tag" data-platform="${pfAttr(svc.platform)}">${platformIcon(svc.platform)}${escapeHtml(platformLabel(svc.platform))}</span>
+      ${svc.featured ? '<span class="badge badge--accent">Popular</span>' : ""}
+    </div>
+    <h3 class="service-card__name" title="${escapeHtml(svc.name)}">${escapeHtml(title)}</h3>
+    ${tags.length ? `<ul class="service-card__tags" aria-label="Service details">${tags.map((x) => `<li>${escapeHtml(x)}</li>`).join("")}</ul>` : ""}
+    ${desc ? `<p class="service-card__desc" title="${escapeHtml(String(svc.description || ""))}">${escapeHtml(desc)}</p>` : '<p class="service-card__desc"></p>'}
+    ${speedMeter(svc.speed)}
+    <dl class="service-card__meta">
+      <div class="service-card__price"><dt>Starting at</dt><dd>${formatCurrency(svc.pricePer1000)} <span class="muted">/ ${escapeHtml(unit)}</span></dd></div>
+      <div><dt>Min – Max</dt><dd>${formatNumber(svc.min)} – ${formatNumber(svc.max)}</dd></div>
+    </dl>
+    ${svc.unavailable
+      ? `<p class="service-card__notice" role="status">Temporarily unavailable. Please check back soon.</p><span class="btn btn--primary btn--block is-disabled" aria-disabled="true">Unavailable</span>`
+      : `<a class="btn btn--primary btn--block" href="service-order?service=${encodeURIComponent(svc.id)}">Order Now</a>`}
+  </article>`;
+}
+
+export function renderFeatured(container, count = 3) {
+  if (!container) return;
+  if (hasError()) {
+    container.innerHTML = `<div class="empty-state empty-state--compact"><p>Unable to load services right now. Please try again shortly.</p></div>`;
     return;
   }
-  if (table) table.hidden = false;
-  if (empty) empty.hidden = true;
-
-  body.innerHTML = filtered
-    .map((s) => {
-      const mapping = Array.isArray(s.provider_services) ? s.provider_services[0] : s.provider_services;
-      const providerLabel = mapping
-        ? `${escapeHtml(mapping.provider_name || "Delix #" + mapping.provider_service_ref)}`
-        : `<span class="muted">Not mapped</span>`;
-      // Delix rates are Kenyan shillings (owner-confirmed), so they are shown as KSh and never converted.
-      const providerCost = mapping?.provider_rate != null ? `KSh ${Number(mapping.provider_rate).toFixed(4).replace(/\.?0+$/, "")}` : "—";
-      const pf = s._pricing;
-      const margin = pf && pf.margin_pct != null ? `${pf.margin_pct}%` : "—";
-      const flags = pf ? `${pf.imported ? `<span class="badge badge--status badge--pending" title="Created by the catalogue sync">Imported</span> ` : ""}${pf.provider_ref ? `<span class="badge badge--status ${pf.sync_ok === true ? "badge--completed" : pf.sync_ok === false ? "badge--cancelled" : "badge--pending"}" title="Last provider check: ${pf.last_sync ? escapeHtml(formatDateTime(pf.last_sync)) : "never"}">${pf.sync_ok === true ? "Synced" : pf.sync_ok === false ? "Not on provider" : "Unverified"}</span> ` : ""}${pf.price_mode === "manual" ? `<span class="muted" style="font-size:.75rem" title="Price was set by an admin and is never changed by a sync">manual price</span>` : ""}` : "";
-      return `<tr data-service-row="${s.id}">
-        <td data-label="Service">
-          <div style="display:flex;align-items:center;gap:6px">
-            <span class="platform-tag platform-tag--${s.platform}">${ServicesData.platformIcon(s.platform)}${ServicesData.platformLabel(s.platform)}</span>
-          </div>
-          <div style="margin-top:4px;font-weight:600">${escapeHtml(s.name)}</div>
-        </td>
-        <td data-label="Provider mapping">${providerLabel}${flags ? `<div style="margin-top:4px">${flags}</div>` : ""}</td>
-        <td data-label="Provider cost">${providerCost}</td>
-        <td data-label="BTECH price">${formatCurrency(s.price_per_1000)}</td>
-        <td data-label="Margin">${margin}</td>
-        <td data-label="Min–Max">${formatNumber(s.min_quantity)}–${formatNumber(s.max_quantity)}</td>
-        <td data-label="Active">${s.active ? `<span class="badge badge--completed">Yes</span>` : `<span class="badge badge--cancelled">No</span>`}</td>
-        <td data-label="Visible">${s.visible ? `<span class="badge badge--completed">Yes</span>` : `<span class="badge badge--cancelled">No</span>`}</td>
-        <td data-label=""><button type="button" class="btn btn--secondary btn--sm" data-edit-service="${s.id}">Edit</button></td>
-      </tr>`;
-    })
-    .join("");
-
-  body.querySelectorAll("[data-edit-service]").forEach((btn) =>
-    btn.addEventListener("click", () => openServiceModal(_adminServices.find((s) => s.id === btn.dataset.editService)))
-  );
-}
-
-function populateServiceSelectOptions() {
-  const platformList = document.querySelector("#svc-platform-options");
-  const categoryList = document.querySelector("#svc-category-options");
-  // Suggest both the original known set AND whatever platforms/categories
-  // are actually in use right now — so admin can pick an existing one for
-  // consistency, or freely type a brand-new one (e.g. "Comments", "Live
-  // Views", "Spotify") with zero code change, per the brief's explicit
-  // "don't hard-code the hierarchy" requirement.
-  const knownPlatforms = new Set(ServicesData.PLATFORMS.map((p) => p.id));
-  const knownCategories = new Set(ServicesData.CATEGORIES.map((c) => c.id));
-  _adminServices.forEach((s) => {
-    knownPlatforms.add(s.platform);
-    knownCategories.add(s.category);
-  });
-  if (platformList) platformList.innerHTML = Array.from(knownPlatforms).map((p) => `<option value="${escapeHtml(p)}">`).join("");
-  if (categoryList) categoryList.innerHTML = Array.from(knownCategories).map((c) => `<option value="${escapeHtml(c)}">`).join("");
-}
-
-function openServiceModal(service) {
-  const modal = document.querySelector("[data-service-modal]");
-  const form = document.querySelector("[data-service-form]");
-  const title = document.querySelector("[data-service-modal-title]");
-  if (!modal || !form) return;
-  form.reset();
-  form.querySelector("[data-form-error]").textContent = "";
-
-  if (service) {
-    title.textContent = "Edit Service";
-    form.querySelector("[name=id]").value = service.id;
-    form.querySelector("[name=name]").value = service.name;
-    form.querySelector("[name=description]").value = service.description || "";
-    form.querySelector("[name=platform]").value = service.platform;
-    form.querySelector("[name=category]").value = service.category;
-    form.querySelector("[name=price_per_1000]").value = service.price_per_1000;
-    form.querySelector("[name=display_order]").value = service.display_order ?? 0;
-    form.querySelector("[name=min_quantity]").value = service.min_quantity;
-    form.querySelector("[name=max_quantity]").value = service.max_quantity;
-    form.querySelector("[name=active]").checked = !!service.active;
-    form.querySelector("[name=visible]").checked = !!service.visible;
-    form.querySelector("[name=featured]").checked = !!service.featured;
-    form.querySelector("[name=refill_enabled]").checked = !!service.refill_enabled;
-    form.querySelector("[name=cancel_enabled]").checked = !!service.cancel_enabled;
-  } else {
-    title.textContent = "Add Service";
-    form.querySelector("[name=id]").value = "";
+  const featured = list()
+    .filter((s) => s.featured)
+    .slice(0, count);
+  if (featured.length === 0) {
+    container.innerHTML = `<div class="empty-state empty-state--compact"><p>No services are currently available.</p></div>`;
+    return;
   }
-  modal.hidden = false;
+  container.innerHTML = featured.map(serviceCard).join("");
+  initScrollReveal(".service-card[data-reveal]");
 }
 
-async function initServicesManagement() {
-  _adminServices = await loadAdminServices();
-  populateServiceSelectOptions();
-  renderAdminServicesTable();
+const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
+const fromPrice = (n) => (Number.isFinite(n) ? `From ${formatCurrency(n)}` : "");
+const hrefFor = (platformId, categoryId) => `services?platform=${encodeURIComponent(platformId)}${categoryId ? `&category=${encodeURIComponent(categoryId)}` : ""}`;
 
-  document.querySelector("[data-admin-services-search]")?.addEventListener(
-    "input",
-    debounce((e) => {
-      _adminServicesSearch = e.target.value;
-      renderAdminServicesTable();
-    }, 200)
-  );
+function categoryTile(categoryId, platformId, info) {
+  const label = displayCategory(categoryId, platformId);
+  return `
+  <a class="catalogue-tile catalogue-tile--type" data-reveal data-platform="${pfAttr(platformId)}" href="${hrefFor(platformId, categoryId)}" title="${escapeHtml(categoryLabel(categoryId))}">
+    <span class="catalogue-tile__glyph" aria-hidden="true">${kindIcon(label)}</span>
+    <span class="catalogue-tile__body">
+      <span class="catalogue-tile__label">${escapeHtml(label)}</span>
+      <span class="catalogue-tile__count">${plural(info.count, "service")}${info.min != null ? ` · ${fromPrice(info.min)}` : ""}</span>
+    </span>
+    <svg class="catalogue-tile__go" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M9 6l6 6-6 6"/></svg>
+  </a>`;
+}
 
-  const modal = document.querySelector("[data-service-modal]");
-  document.querySelector("[data-add-service]")?.addEventListener("click", () => openServiceModal(null));
-  document.querySelectorAll("[data-service-modal-close]").forEach((b) => b.addEventListener("click", () => (modal.hidden = true)));
+function platformTile(platformId, info) {
+  return `
+  <a class="catalogue-tile catalogue-tile--platform" data-reveal data-platform="${pfAttr(platformId)}" href="${hrefFor(platformId)}">
+    <span class="catalogue-tile__icon platform-badge platform-badge--${pfAttr(platformId)}" data-platform="${pfAttr(platformId)}" aria-hidden="true">${PLATFORM_ICONS[pfKey(platformId)] || ""}</span>
+    <span class="catalogue-tile__body">
+      <span class="catalogue-tile__label">${escapeHtml(platformLabel(platformId))}</span>
+      ${info.count > 0
+        ? `<span class="catalogue-tile__count">${plural(info.types, "service type")} · ${plural(info.count, "service")}</span>
+      ${info.min != null ? `<span class="catalogue-tile__from">${fromPrice(info.min)}</span>` : ""}`
+        : `<span class="catalogue-tile__count">Currently unavailable</span>`}
+    </span>
+  </a>`;
+}
 
-  document.querySelector("[data-service-form]")?.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const form = e.currentTarget;
-    const errorBox = form.querySelector("[data-form-error]");
-    const submitBtn = form.querySelector("[type=submit]");
-    errorBox.textContent = "";
+function renderBreadcrumb(platform, category) {
+  const nav = document.querySelector("[data-services-breadcrumb]");
+  if (!nav) return;
+  if (!platform) {
+    nav.style.display = "none";
+    nav.innerHTML = "";
+    return;
+  }
+  nav.style.display = "block";
+  const parts = [`<a href="services">Services</a>`];
+  parts.push(category ? `<a href="${hrefFor(platform)}" data-platform="${pfAttr(platform)}">${escapeHtml(platformLabel(platform))}</a>` : `<span data-platform="${pfAttr(platform)}" aria-current="page">${escapeHtml(platformLabel(platform))}</span>`);
+  if (category) parts.push(`<span aria-current="page">${escapeHtml(displayCategory(category, platform))}</span>`);
+  nav.innerHTML = parts.join(` <span class="muted" aria-hidden="true">/</span> `);
+}
 
-    const id = form.querySelector("[name=id]").value;
-    const name = form.querySelector("[name=name]").value.trim();
-    const price = Number(form.querySelector("[name=price_per_1000]").value);
-    const min = Number(form.querySelector("[name=min_quantity]").value);
-    const max = Number(form.querySelector("[name=max_quantity]").value);
+// Groups live services into {count, min price, ...} per key, preserving the order the admin set (display_order).
+function groupBy(list, keyFn) {
+  const m = new Map();
+  for (const s of list) {
+    const k = keyFn(s);
+    const g = m.get(k) || { key: k, count: 0, min: null, types: new Set(), order: m.size };
+    g.count += 1;
+    g.min = g.min == null ? s.pricePer1000 : Math.min(g.min, s.pricePer1000);
+    g.types.add(s.category);
+    m.set(k, g);
+  }
+  return [...m.values()].map((g) => ({ ...g, types: g.types.size }));
+}
 
-    if (name.length < 2) return void (errorBox.textContent = "Please enter a service name.");
-    if (!Number.isFinite(price) || price <= 0) return void (errorBox.textContent = "Price must be a positive number.");
-    if (!Number.isFinite(min) || min <= 0) return void (errorBox.textContent = "Minimum quantity must be a positive number.");
-    if (!Number.isFinite(max) || max < min) return void (errorBox.textContent = "Maximum quantity must be greater than or equal to the minimum.");
+function sortTiles(groups, sort, labelFn) {
+  const g = groups.slice();
+  if (sort === "admin") return g.sort((a, b) => a.order - b.order);
+  if (sort === "count") return g.sort((a, b) => b.count - a.count || labelFn(a.key).localeCompare(labelFn(b.key)));
+  if (sort === "price") return g.sort((a, b) => (a.min ?? Infinity) - (b.min ?? Infinity) || labelFn(a.key).localeCompare(labelFn(b.key)));
+  return g.sort((a, b) => labelFn(a.key).localeCompare(labelFn(b.key)));
+}
+const TILE_SORTS = [["name", "Name: A–Z"], ["admin", "Store order"], ["count", "Most services"], ["price", "Lowest price"]];
+const SERVICE_SORTS = [["featured", "Featured first"], ["price-asc", "Price: low to high"], ["price-desc", "Price: high to low"], ["name-asc", "Name: A–Z"]];
 
-    const payload = {
-      name,
-      description: form.querySelector("[name=description]").value.trim(),
-      platform: form.querySelector("[name=platform]").value,
-      category: form.querySelector("[name=category]").value,
-      price_per_1000: price,
-      min_quantity: min,
-      max_quantity: max,
-      display_order: Number(form.querySelector("[name=display_order]").value) || 0,
-      active: form.querySelector("[name=active]").checked,
-      visible: form.querySelector("[name=visible]").checked,
-      featured: form.querySelector("[name=featured]").checked,
-      refill_enabled: form.querySelector("[name=refill_enabled]").checked,
-      cancel_enabled: form.querySelector("[name=cancel_enabled]").checked,
-    };
+// ---------------------------------------------------------------------------------------------------------------
+// Platform page (sidebar + selected category). Everything shown comes from the live catalogue passed in; nothing
+// here is hardcoded content. One DOM, two layouts: wide screens show the category sidebar next to the services,
+// phones show either the category list OR the selected category (with Back + a compact switcher), never both.
+// ---------------------------------------------------------------------------------------------------------------
+const CHEVRON = `<svg class="cat-nav__go" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M9 6l6 6-6 6"/></svg>`;
+const BACK_ICON = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M15 6l-6 6 6 6"/></svg>`;
+const rangeText = (list) => {
+  const mins = list.map((x) => x.pricePer1000).filter(Number.isFinite);
+  return mins.length ? `From ${formatCurrency(Math.min(...mins))}` : "";
+};
 
-    setButtonLoading(submitBtn, true, "Saving…");
-    // Client-side checks above are for a fast/clear message only — the
-    // actual enforcement is the services_price_positive / services_min_positive
-    // / services_max_gte_min CHECK constraints in Postgres and the
-    // services_write_admin RLS policy, both of which apply no matter how
-    // this request is made.
-    const { error } = id
-      ? await supabase.from("services").update(payload).eq("id", id)
-      : await supabase.from("services").insert({ id: generateId("svc"), ...payload });
-    setButtonLoading(submitBtn, false);
+function platformHeaderHtml(platform, inPlatform, typeCount) {
+  const bits = [plural(typeCount, "service type"), plural(inPlatform.length, "service"), rangeText(inPlatform)].filter(Boolean);
+  return `
+  <header class="cat-head">
+    <span class="cat-head__badge platform-badge platform-badge--${pfAttr(platform)}" data-platform="${pfAttr(platform)}" aria-hidden="true">${PLATFORM_ICONS[pfKey(platform)] || ""}</span>
+    <div class="cat-head__text">
+      <h2 class="cat-head__title" data-cat-title tabindex="-1">${escapeHtml(platformLabel(platform))} Services</h2>
+      <p class="cat-head__sub">${escapeHtml(bits.join(" · "))}</p>
+    </div>
+  </header>`;
+}
 
-    if (error) {
-      errorBox.textContent = friendlyError("generic");
-      console.error("Service save failed:", error);
+function helpCardHtml(platform) {
+  return `
+  <aside class="cat-help" aria-label="Help">
+    <h3 class="cat-help__title">Need help with ${escapeHtml(platformLabel(platform))}?</h3>
+    <p class="cat-help__text">Our support team is ready to assist with any questions or issues.</p>
+    <a class="btn btn--primary btn--block" href="support">Contact Support</a>
+  </aside>`;
+}
+
+function navHtml(platform, groups, activeCategory) {
+  const items = groups.map((g) => {
+    const label = displayCategory(g.key, platform);
+    const active = g.key === activeCategory;
+    return `<li><a class="cat-nav__item${active ? " is-active" : ""}" data-cat-link data-cat-key="${escapeHtml(g.key)}" href="${hrefFor(platform, g.key)}" title="${escapeHtml(categoryLabel(g.key))}"${active ? ' aria-current="page"' : ""}>
+      <span class="cat-nav__glyph" aria-hidden="true">${kindIcon(label)}</span>
+      <span class="cat-nav__body"><span class="cat-nav__label">${escapeHtml(label)}</span><span class="cat-nav__count">${plural(g.count, "service")}${g.min != null ? ` · ${fromPrice(g.min)}` : ""}</span></span>${CHEVRON}</a></li>`;
+  });
+  return `<nav class="cat-nav" aria-label="${escapeHtml(platformLabel(platform))} service types"><p class="cat-nav__title">Service types</p><ul class="cat-nav__list">${items.join("")}</ul></nav>`;
+}
+
+function categoryMainHtml(platform, category, groups, leaf) {
+  const label = displayCategory(category, platform);
+  const meta = CATEGORIES.find((c) => c.id === category);
+  const note = meta && typeof meta.description === "string" && meta.description.trim() ? displayDescription(meta.description) : rangeText(leaf);
+  const options = groups.map((g) => `<option value="${hrefFor(platform, g.key)}"${g.key === category ? " selected" : ""}>${escapeHtml(displayCategory(g.key, platform))} (${g.count})</option>`).join("");
+  return `
+  <div class="cat-bar">
+    <a class="cat-back" data-cat-link href="${hrefFor(platform)}">${BACK_ICON}<span>Back to Categories</span></a>
+    <label class="cat-switch"><span class="sr-only">Switch service type</span>
+      <select data-cat-switch aria-label="Switch service type">${options}</select></label>
+  </div>
+  <div class="cat-section">
+    <span class="cat-section__glyph" aria-hidden="true">${kindIcon(label)}</span>
+    <div class="cat-section__text">
+      <h3 class="cat-section__title" data-cat-title tabindex="-1">${escapeHtml(label)}</h3>
+      ${note ? `<p class="cat-section__note">${escapeHtml(note)}</p>` : ""}
+    </div>
+    <span class="cat-section__count">${plural(leaf.length, "service")}</span>
+  </div>
+  <div data-cat-services-slot></div>`;
+}
+
+function promptMainHtml(platform, inPlatform) {
+  return `<div class="cat-prompt"><h3>Choose a service type</h3><p>Pick a type on the left to see its ${escapeHtml(platformLabel(platform))} services, prices and order limits.</p><p class="cat-prompt__meta">${escapeHtml([plural(inPlatform.length, "service"), rangeText(inPlatform)].filter(Boolean).join(" · "))}</p></div>`;
+}
+
+function unavailableHtml(platform) {
+  return `
+  <div class="cat-unavailable" data-platform="${pfAttr(platform)}">
+    <span class="cat-unavailable__badge platform-badge platform-badge--${pfAttr(platform)}" data-platform="${pfAttr(platform)}" aria-hidden="true">${PLATFORM_ICONS[pfKey(platform)] || ""}</span>
+    <h3>${escapeHtml(platformLabel(platform))} services are currently unavailable</h3>
+    <p>We don't have any ${escapeHtml(platformLabel(platform))} services available right now. New services appear here as soon as they are added, so please check back soon.</p>
+    <div class="cat-unavailable__actions">
+      <a class="btn btn--primary" href="services" data-cat-link>Browse other platforms</a>
+      <a class="btn btn--secondary" href="support">Contact Support</a>
+    </div>
+  </div>`;
+}
+
+export function initServicesPage() {
+  const grid = document.querySelector("[data-services-grid]");
+  const tilesGrid = document.querySelector("[data-catalogue-tiles]");
+  const searchInput = document.querySelector("[data-services-search]");
+  const sortSelect = document.querySelector("[data-sort-filter]");
+  const emptyState = document.querySelector("[data-services-empty]");
+  const countLabel = document.querySelector("[data-services-count]");
+  const heading = document.querySelector("[data-catalogue-heading]");
+  if (!grid) return;
+
+  // The platform page layout lives in a container created here, so services.html needs no change.
+  let layout = document.querySelector("[data-cat-layout]");
+  if (!layout) {
+    layout = document.createElement("div");
+    layout.setAttribute("data-cat-layout", "");
+    layout.hidden = true;
+    (tilesGrid || grid).parentNode.insertBefore(layout, tilesGrid || grid);
+  }
+  // The services grid is moved into the layout for the selected-category view and put back everywhere else.
+  const gridHome = { parent: grid.parentNode, next: grid.nextSibling };
+  function restoreGrid() {
+    if (grid.parentNode !== gridHome.parent) gridHome.parent.insertBefore(grid, gridHome.next && gridHome.next.parentNode === gridHome.parent ? gridHome.next : null);
+  }
+  function hideLayout() {
+    document.body.classList.remove("cat-platform-view");
+    restoreGrid();
+    layout.hidden = true;
+    layout.innerHTML = "";
+  }
+  let savedScroll = null;   // scroll position of the category list, restored when the user comes Back to it
+  let lastCategory = "";    // the category they were just in, so the list can highlight where they were
+
+  // Presentation only: names the tile level being shown ("Platforms" / "Service types").
+  function setHeading(text) {
+    if (!heading) return;
+    heading.textContent = text;
+    heading.hidden = !text;
+  }
+
+  if (hasError()) {
+    grid.hidden = true;
+    if (countLabel) countLabel.textContent = "Unable to load services";
+    if (emptyState) {
+      emptyState.hidden = false;
+      emptyState.innerHTML = `<h3>Unable to load services</h3><p>Something went wrong loading the catalogue. Please refresh the page or try again shortly.</p>`;
+    }
+    return;
+  }
+
+  // The sort control adapts to the level being shown: tiles (platforms / service types) vs. services.
+  let sortMode = "";
+  const sortValues = { tiles: "name", services: "featured" };
+  function setSortMode(mode) {
+    if (!sortSelect || sortMode === mode) return;
+    if (sortMode) sortValues[sortMode] = sortSelect.value;
+    sortMode = mode;
+    const opts = mode === "tiles" ? TILE_SORTS : SERVICE_SORTS;
+    sortSelect.innerHTML = opts.map(([v, l]) => `<option value="${v}">${l}</option>`).join("");
+    sortSelect.value = sortValues[mode];
+    sortSelect.setAttribute("aria-label", mode === "tiles" ? "Sort categories" : "Sort services");
+  }
+
+  function sortServices(services, sort) {
+    if (sort === "price-asc") return services.slice().sort((a, b) => a.pricePer1000 - b.pricePer1000);
+    if (sort === "price-desc") return services.slice().sort((a, b) => b.pricePer1000 - a.pricePer1000);
+    if (sort === "name-asc") return services.slice().sort((a, b) => a.name.localeCompare(b.name));
+    return services.slice().sort((a, b) => (b.featured ? 1 : 0) - (a.featured ? 1 : 0));
+  }
+
+  function showEmpty(message) {
+    hideLayout();
+    setHeading("");
+    grid.hidden = true;
+    tilesGrid.hidden = true;
+    if (emptyState) {
+      emptyState.hidden = false;
+      emptyState.innerHTML = message;
+    }
+  }
+
+  function showServiceGrid(services, sort, { inLayout = false } = {}) {
+    if (!inLayout) hideLayout();
+    setHeading("");
+    tilesGrid.hidden = true;
+    const sorted = sortServices(services, sort);
+    if (sorted.length === 0) {
+      showEmpty(
+        `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg><h3>No services found</h3><p>Try a different search term, or go back and browse another category.</p>`
+      );
+      return;
+    }
+    if (emptyState) emptyState.hidden = true;
+    grid.hidden = false;
+    grid.innerHTML = sorted.map(serviceCard).join("");
+    initScrollReveal(".service-card[data-reveal]");
+  }
+
+  // Renders whichever level of the hierarchy the URL currently points to:
+  // no platform -> platform tiles; platform only -> category tiles within
+  // it; platform + category -> the actual orderable services. A search
+  // query bypasses all of that and flattens straight to matching results,
+  // since "search across platform/type/name/description" and "hierarchical
+  // browse" are two different, equally valid ways to find something.
+  function render() {
+    const params = new URLSearchParams(window.location.search);
+    const platform = params.get("platform") || "";
+    const category = params.get("category") || "";
+    const query = (searchInput?.value || "").trim().toLowerCase();
+    const all = list();
+    const tileLevel = !query && !(platform && category);
+    setSortMode(tileLevel ? "tiles" : "services");
+    const sort = sortSelect?.value || (tileLevel ? "name" : "featured");
+
+    if (query) {
+      renderBreadcrumb("", "");
+      const matches = all.filter(
+        (s) =>
+          s.name.toLowerCase().includes(query) ||
+          displayService(s).title.toLowerCase().includes(query) ||
+          String(s.description || "").toLowerCase().includes(query) ||
+          platformLabel(s.platform).toLowerCase().includes(query) ||
+          categoryLabel(s.category).toLowerCase().includes(query) ||
+          displayCategory(s.category, s.platform).toLowerCase().includes(query)
+      );
+      if (countLabel) countLabel.textContent = `${matches.length} result${matches.length === 1 ? "" : "s"} for "${searchInput.value.trim()}"`;
+      showServiceGrid(matches, sort);
       return;
     }
 
-    modal.hidden = true;
-    _adminServices = await loadAdminServices();
-    populateServiceSelectOptions();
-    renderAdminServicesTable();
-    showToast(id ? "Service updated." : "Service created.", "success");
+    if (!platform) {
+      renderBreadcrumb("", "");
+      hideLayout();
+      const byPlatform = groupBy(all, (s) => s.platform);
+      // WhatsApp is always offered as a platform so customers can reach its page; with no admin-configured services it
+      // shows the "currently unavailable" state. No services, prices or categories are invented for it.
+      if (all.length > 0 && !byPlatform.some((g) => pfKey(g.key) === "whatsapp")) {
+        byPlatform.push({ key: "whatsapp", count: 0, min: null, types: 0, order: byPlatform.length });
+      }
+      if (all.length === 0) {
+        showEmpty(`<h3>No services are currently available</h3><p>Please check back soon.</p>`);
+        if (countLabel) countLabel.textContent = "0 services";
+        return;
+      }
+      if (countLabel) countLabel.textContent = `${plural(byPlatform.filter((g) => g.count > 0).length, "platform")}, ${plural(all.length, "service")} total`;
+      grid.hidden = true;
+      if (emptyState) emptyState.hidden = true;
+      tilesGrid.hidden = false;
+      setHeading("Platforms");
+      tilesGrid.innerHTML = sortTiles(byPlatform, sort, platformLabel)
+        .map((g) => platformTile(g.key, g))
+        .join("");
+      initScrollReveal(".catalogue-tile[data-reveal]");
+      return;
+    }
+
+    const inPlatform = all.filter((s) => s.platform === platform);
+
+    if (inPlatform.length === 0) {
+      renderBreadcrumb(platform, "");
+      showEmpty(unavailableHtml(platform));
+      if (countLabel) countLabel.textContent = `${platformLabel(platform)} services are currently unavailable`;
+      return;
+    }
+
+    // A category with no services (stale link, or the admin hid them) falls back to the category list.
+    let leaf = category ? inPlatform.filter((s) => s.category === category) : [];
+    let activeCategory = category;
+    if (category && leaf.length === 0) {
+      activeCategory = "";
+      history.replaceState(null, "", hrefFor(platform));
+    }
+
+    const groups = sortTiles(groupBy(inPlatform, (s) => s.category), sortMode === "tiles" ? sortSelect?.value || "name" : sortValues.tiles, (k) => displayCategory(k, platform));
+    renderBreadcrumb(platform, activeCategory);
+    renderPlatformLayout(platform, activeCategory, inPlatform, groups, leaf, sort);
+  }
+
+  let lastKey = null;
+  function headerOffset() {
+    return (parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--header-height")) || 68) + 8;
+  }
+
+  function renderPlatformLayout(platform, category, inPlatform, groups, leaf, sort) {
+    tilesGrid.hidden = true;
+    tilesGrid.innerHTML = ""; // the category list now lives in the layout; never keep a second copy
+    grid.hidden = true;       // no stale service cards from a category the customer just left
+    grid.innerHTML = "";
+    setHeading("");
+    if (emptyState) emptyState.hidden = true;
+    restoreGrid();
+    layout.hidden = false;
+    document.body.classList.add("cat-platform-view"); // lets phones drop the duplicate page title (see catalogue.css)
+    layout.className = `cat-layout ${category ? "cat-layout--category" : "cat-layout--list"}`;
+    layout.setAttribute("data-platform", pfKey(platform));
+    layout.innerHTML = `
+      ${platformHeaderHtml(platform, inPlatform, groups.length)}
+      <div class="cat-body">
+        <div class="cat-side">${navHtml(platform, groups, category)}${helpCardHtml(platform)}</div>
+        <section class="cat-main" aria-live="polite">${category ? categoryMainHtml(platform, category, groups, leaf) : promptMainHtml(platform, inPlatform)}</section>
+      </div>`;
+
+    if (category) {
+      layout.querySelector("[data-cat-services-slot]").appendChild(grid);
+      if (countLabel) countLabel.textContent = `${plural(leaf.length, "service")} in ${displayCategory(category, platform)}`;
+      showServiceGrid(leaf, sort, { inLayout: true });
+    } else {
+      if (countLabel) countLabel.textContent = `${plural(groups.length, "service type")} · ${plural(inPlatform.length, "service")}`;
+      initScrollReveal(".cat-nav__item");
+    }
+
+    // Browsing context: entering a category brings its start into view; returning to the list restores where the
+    // customer was and marks the category they just left.
+    const key = `${platform}|${category}`;
+    if (key !== lastKey) {
+      const userNavigated = lastKey !== null;
+      if (category) {
+        lastCategory = category;
+        const top = layout.getBoundingClientRect().top + window.scrollY - headerOffset();
+        if (window.scrollY > top) window.scrollTo(0, Math.max(0, top));
+        if (userNavigated) layout.querySelector("[data-cat-title]")?.focus({ preventScroll: true });
+      } else if (userNavigated) {
+        const i = lastKey.indexOf("|");
+        const cameBack = lastKey.slice(0, i) === platform && lastKey.slice(i + 1) !== "";
+        if (cameBack) {
+          if (savedScroll !== null) window.scrollTo(0, savedScroll);
+          const last = lastCategory && Array.from(layout.querySelectorAll("[data-cat-key]")).find((a) => a.dataset.catKey === lastCategory);
+          if (last) {
+            last.classList.add("is-last");
+            const r = last.getBoundingClientRect();
+            if (r.top < headerOffset() || r.bottom > window.innerHeight) last.scrollIntoView({ block: "center" });
+            last.focus({ preventScroll: true });
+          }
+        } else {
+          // A different platform: start at its top, and forget the old platform's list position.
+          savedScroll = null;
+          lastCategory = "";
+          const top = layout.getBoundingClientRect().top + window.scrollY - headerOffset();
+          if (window.scrollY > top) window.scrollTo(0, Math.max(0, top));
+        }
+      }
+      lastKey = key;
+    }
+  }
+
+  searchInput?.addEventListener("input", debounce(render, 200));
+  sortSelect?.addEventListener("change", render);
+  window.addEventListener("popstate", render);
+
+  // Intercept tile/breadcrumb clicks so browsing is instant (no full page
+  // reload) while still updating the URL — back/forward and shareable
+  // links both keep working since it's a real query-param-addressable state.
+  document.addEventListener("click", (e) => {
+    const link = e.target.closest("[data-catalogue-tiles] a, [data-services-breadcrumb] a, [data-cat-layout] a[data-cat-link]");
+    if (!link) return;
+    if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.shiftKey || e.button > 0) return; // let "open in new tab" work
+    e.preventDefault();
+    // Remember the list's scroll position when stepping from the category list into a category.
+    const here = new URLSearchParams(window.location.search);
+    if (here.get("platform") && !here.get("category") && /[?&]category=/.test(link.getAttribute("href") || "")) savedScroll = window.scrollY;
+    if (searchInput) searchInput.value = "";
+    history.pushState(null, "", link.getAttribute("href"));
+    render();
   });
+  // Compact category switcher (phones): jumps straight to another category without going back to the list.
+  document.addEventListener("change", (e) => {
+    const sel = e.target.closest?.("[data-cat-switch]");
+    if (!sel || !sel.value) return;
+    history.pushState(null, "", sel.value);
+    render();
+  });
+
+  render();
 }
+
+export const ServicesService = { preload, list, hasError, isOfflineFallback };
+export const ServicesData = { PLATFORMS, CATEGORIES, platformLabel, categoryLabel, platformIcon };
+export { findService };
