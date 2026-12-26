@@ -745,4 +745,4 @@ export function initServicesPage() {
 
 export const ServicesService = { preload, list, hasError, isOfflineFallback };
 export const ServicesData = { PLATFORMS, CATEGORIES, platformLabel, categoryLabel, platformIcon };
-export { findService };
+export { findService, speedMeter };
