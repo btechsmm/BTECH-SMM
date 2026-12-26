@@ -21,7 +21,7 @@
  */
 
 import { supabase } from "./supabase.js";
-import { findService, ServicesService, ServicesData } from "./services.js";
+import { findService, ServicesService, ServicesData, speedMeter } from "./services.js";
 import { formatCurrency, formatNumber, formatDateTime, timeAgo, isValidUrl, generateId, escapeHtml, showToast, setButtonLoading, friendlyError, debounce } from "./utils.js";
 import { fetchWalletBalance, computeWalletState, walletSummaryHtml, invokeWalletPay } from "./wallet-pay.js";
 import { openMpesaTopUp } from "./mpesa-card.js";
@@ -112,7 +112,8 @@ export async function initOrderForm() {
     <dl class="service-card__meta">
       <div><dt>Price</dt><dd>${formatCurrency(service.pricePer1000)} / ${unit}</dd></div>
       <div><dt>Min – Max</dt><dd>${formatNumber(service.min)} – ${formatNumber(service.max)}</dd></div>
-    </dl>`;
+    </dl>
+    ${service.speed ? `<div class="order-speed">${speedMeter(service.speed)}<p class="muted order-speed__note">Estimated delivery speed, based on recent orders. Actual time can vary with demand.</p></div>` : ""}`;
 
   const quantityInput = form.querySelector("[name=quantity]");
   const urlInput = form.querySelector("[name=target]");
