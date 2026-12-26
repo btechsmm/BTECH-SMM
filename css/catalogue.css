@@ -242,3 +242,7 @@ body.kbd-open .call-fab { display: none; }
 .speed-meter__txt b { font-size: 13px; font-weight: 700; color: var(--sp-c); }
 :root[data-theme="dark"] .speed-meter--fast { --sp-c: #4ade80; }
 :root[data-theme="dark"] .speed-meter--slow { --sp-c: #fb923c; }
+
+/* Delivery-speed block on the order page (under price / min–max) */
+.order-speed { display: flex; flex-direction: column; gap: var(--sp-2); margin-top: var(--sp-4); padding-top: var(--sp-4); border-top: 1px solid var(--border-color); }
+.order-speed__note { margin: 0; font-size: var(--fs-xs); }
