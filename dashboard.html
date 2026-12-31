@@ -22,6 +22,181 @@
   <link rel="stylesheet" href="css/components.css" />
   <link rel="stylesheet" href="css/dashboard.css" />
   <link rel="stylesheet" href="css/responsive.css" />
+  <!-- Maintenance notice styling -->
+  <style>
+    #maintenance-notice {
+      width: calc(100% - 239px);
+      margin-left: 239px;
+      box-sizing: border-box;
+      background: #eef4ff;
+      border-top: 1px solid rgba(22, 119, 232, 0.12);
+      border-bottom: 1px solid rgba(22, 119, 232, 0.18);
+      padding: 13px 22px;
+      font-family: Inter, sans-serif;
+      position: relative;
+      z-index: 2;
+      margin-top: 40px;
+      padding-top: 40px;
+    }
+
+    #maintenance-notice .maintenance-inner {
+      max-width: 1200px;
+      margin: 0 auto;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      flex-wrap: wrap;
+    }
+
+    #maintenance-notice .maintenance-message {
+      display: flex;
+      align-items: flex-start;
+      gap: 11px;
+      flex: 1;
+      min-width: 230px;
+    }
+
+    #maintenance-notice .maintenance-icon {
+      width: 34px;
+      height: 34px;
+      min-width: 34px;
+      border-radius: 50%;
+      background: rgba(22, 119, 232, 0.12);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: #1677E8;
+      font-size: 17px;
+      padding-top: 30px;
+    }
+
+    #maintenance-notice .maintenance-title {
+      color: #0B2148;
+      font-size: 13px;
+      font-weight: 800;
+      margin-bottom: 4px;
+    }
+
+    #maintenance-notice .maintenance-text {
+      color: #45566f;
+      font-size: 12px;
+      line-height: 1.6;
+      margin: 0;
+    }
+
+    #maintenance-notice .maintenance-actions {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    #maintenance-notice .maintenance-support {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 9px 15px;
+      border-radius: 6px;
+      background: #1677E8;
+      color: #fff;
+      text-decoration: none;
+      font-size: 11px;
+      font-weight: 700;
+      white-space: nowrap;
+      transition: background 0.2s ease;
+    }
+
+    #maintenance-notice .maintenance-support:hover {
+      background: #0B2148;
+    }
+
+    #maintenance-notice .maintenance-close {
+      border: 0;
+      background: transparent;
+      color: #64748b;
+      font-size: 21px;
+      cursor: pointer;
+      padding: 3px 6px;
+      line-height: 1;
+    }
+
+    @media (max-width: 768px) {
+      #maintenance-notice {
+        width: 100%;
+        margin-left: 0;
+        padding: 12px 14px;
+      }
+
+      #maintenance-notice .maintenance-inner {
+        align-items: flex-start;
+      }
+
+      #maintenance-notice .maintenance-message {
+        min-width: 0;
+      }
+
+      #maintenance-notice .maintenance-actions {
+        margin-left: 45px;
+      }
+    }
+  </style>
+
+</head>
+
+<body data-page="home" data-nav="customer">
+
+  <script src="js/prepaint.js"></script>
+
+  <a href="#main" class="skip-link">Skip to content</a>
+
+  <header id="site-header"></header>
+
+  <!-- BTECH SMM MAINTENANCE NOTICE -->
+  <div id="maintenance-notice" role="status" aria-label="System maintenance announcement">
+
+    <div class="maintenance-inner">
+
+      <div class="maintenance-message">
+
+        <span class="maintenance-icon" aria-hidden="true">⚙</span>
+
+        <div>
+          <div class="maintenance-title" >
+            Scheduled System Maintenance
+          </div>
+
+          <p class="maintenance-text">
+            We're currently carrying out system improvements to make BTECH SMM better and more reliable.
+            You may experience occasional interruptions or delays during this period.
+            We kindly ask for your patience and understanding. If you encounter any issues,
+            please reach out to our customer support team.
+          </p>
+        </div>
+
+      </div>
+
+      <div class="maintenance-actions">
+
+        <a href="https://wa.me/254184425902"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="maintenance-support">
+          Contact Support
+        </a>
+
+        <button type="button"
+          class="maintenance-close"
+          id="close-maintenance"
+          aria-label="Dismiss maintenance notice">
+          &times;
+        </button>
+
+      </div>
+
+    </div>
+
+  </div>
+  <!-- END MAINTENANCE NOTICE -->
 </head>
 
 <body data-page="dashboard" data-nav="customer" data-requires-auth="true">
