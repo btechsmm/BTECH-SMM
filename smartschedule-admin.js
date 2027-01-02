@@ -293,7 +293,7 @@ function planAction(action) {
   const id = st.plan;
   const simple = {
     approve: ["Approve this schedule?", "Approve", false, "Batches will start at their scheduled times."],
-    reject: ["Reject and refund this schedule?", "Reject & refund", true, "The full amount returns to the customer's wallet once."],
+    reject: ["Reject and refund this schedule?", "Reject & refund", true, "The full amount returns to the customer's wallet once. The customer will see this reason, so keep it polite and free of internal or provider details."],
     pause: ["Pause this schedule?", "Pause", false, "Unsent batches are held until you resume."],
     resume: ["Resume this schedule?", "Resume", false, ""],
     cancel: ["Cancel and refund unsent batches?", "Cancel & refund", true, "Only batches not yet sent are refunded. Sent batches are not touched."],
