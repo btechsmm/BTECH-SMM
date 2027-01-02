@@ -23,6 +23,7 @@
  * even though they took effect immediately server-side. Supabase
  * requests must always hit the network live.
  *
+ * v44: SmartSchedule admin panel (smartschedule-admin.js), hidden unless the server confirms an administrator.
  * v33: BTECH CYBER DEFENSE admin module (cyber-defense.js / .css), hidden from non-security admins.
  * v26: BTECH CUSTOMER SUPPORT — AI chat widget, ticket threads, admin Customer Service & Support (support-chat.*, support-admin.js, support.js, main.js).
  * v23: White top bar in both themes, larger logos, sidebar drawn in the first frame (prepaint.js, shell.js, sidebar.js, components.css, customer pages).
@@ -43,7 +44,7 @@
  * handler.
  */
 
-const CACHE_VERSION = "btechsmm-v43";
+const CACHE_VERSION = "btechsmm-v44";
 // Pages are listed by their clean URL (Render rewrites /login -> login.html). offline.html is kept as a
 // real file name on purpose: it is the fixed fallback served by the fetch handler below.
 const PRECACHE_URLS = [
@@ -93,6 +94,7 @@ const PRECACHE_URLS = [
   "js/wallet-pay.js",
   "js/loyalty.js",
   "js/loyalty-admin.js",
+  "js/smartschedule-admin.js",
   "js/admin-dashboard.js",
   "js/ambassador.js",
   "js/ambassador-admin.js",
