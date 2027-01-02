@@ -21,7 +21,7 @@
  */
 
 import { supabase } from "./supabase.js";
-import { findService, ServicesService, ServicesData } from "./services.js";
+import { findService, ServicesService, ServicesData, speedMeter } from "./services.js";
 import { formatCurrency, formatNumber, formatDateTime, timeAgo, isValidUrl, generateId, escapeHtml, showToast, setButtonLoading, friendlyError, debounce } from "./utils.js";
 import { fetchWalletBalance, computeWalletState, walletSummaryHtml, invokeWalletPay } from "./wallet-pay.js";
 import { openMpesaTopUp } from "./mpesa-card.js";
@@ -112,7 +112,11 @@ export async function initOrderForm() {
     <dl class="service-card__meta">
       <div><dt>Price</dt><dd>${formatCurrency(service.pricePer1000)} / ${unit}</dd></div>
       <div><dt>Min – Max</dt><dd>${formatNumber(service.min)} – ${formatNumber(service.max)}</dd></div>
-    </dl>`;
+    </dl>
+    ${service.speed ? `<div class="order-speed">${speedMeter(service.speed)}<p class="muted order-speed__note">Estimated delivery speed, based on recent orders. Actual time can vary with demand.</p></div>` : ""}`;
+
+  // SmartSchedule (optional premium card). Fire-and-forget: it can never delay or break the normal order form.
+  import("./smartschedule.js").then((m) => m.mountSmartSchedule({ service })).catch(() => {});
 
   const quantityInput = form.querySelector("[name=quantity]");
   const urlInput = form.querySelector("[name=target]");
@@ -320,6 +324,7 @@ export async function initOrdersList() {
   const searchInput = document.querySelector("[data-orders-search]");
   const statusFilter = document.querySelector("[data-orders-status-filter]");
   if (!tbody) return;
+  import("./smartschedule.js").then((m) => m.mountMySchedulesOnOrdersPage()).catch(() => {});
 
   await ServicesService.preload();
   const { data, error } = await supabase.from("orders").select("*").order("created_at", { ascending: false });
@@ -414,8 +419,10 @@ export async function initOrderDetails() {
   const latestCancellation = (cancellations || [])[0] || null;
   const latestRefund = (refunds || [])[0] || null;
 
-  const canCancel = ["pending", "processing"].includes(order.status) && latestCancellation?.status !== "pending";
-  const canRefund = order.status !== "cancelled" && latestRefund?.status !== "pending";
+  // Orders created by a SmartSchedule plan are managed by BTECH: no self-service cancel/refund request.
+  const isScheduled = String(order.id).startsWith("SCH-");
+  const canCancel = !isScheduled && ["pending", "processing"].includes(order.status) && latestCancellation?.status !== "pending";
+  const canRefund = !isScheduled && order.status !== "cancelled" && latestRefund?.status !== "pending";
   // Unpaid orders that are still live can be paid from the wallet. (The
   // database re-checks all of this; this only decides whether to show the panel.)
   const canPay = order.paymentStatus === "unpaid" && ["pending", "processing"].includes(order.status) && latestCancellation?.status !== "pending";
@@ -475,6 +482,7 @@ export async function initOrderDetails() {
       : ""
     }
 
+    ${isScheduled ? `<p class="form-hint" style="margin-top:var(--sp-4)">This order is one batch of your SmartSchedule plan. To change or cancel it, contact support.</p>` : ""}
     <div class="order-actions" style="display:flex;gap:var(--sp-3);flex-wrap:wrap;margin-top:var(--sp-6)">
       ${order.status === "cancelled"
       ? ""
