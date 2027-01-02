@@ -293,6 +293,11 @@ async function loadProviderMappings() {
   renderUnpurchasable(table, availRows);
   loadCatalogueTools().catch(() => {});
   // Delivery-speed labels (migration_service_speed.sql). Optional: without it the control simply does not appear.
+  const pinned = new Set(); let pinAvailable = false;
+  try {
+    const { data: pfd, error: pferr } = await supabase.rpc("admin_price_follow_get");
+    if (!pferr && pfd) { pinAvailable = true; (pfd.pinned || []).forEach((id) => pinned.add(String(id))); }
+  } catch (_e) { /* optional */ }
   const speedMap = new Map();
   try {
     const { data: sp, error: sperr } = await supabase.rpc("admin_service_speeds");
@@ -332,13 +337,14 @@ async function loadProviderMappings() {
         <select data-speed-set="${escapeHtml(String(m.service_id))}" style="font-size:.8rem">
           ${[["auto", spd.measured_tier ? `Auto (measured: ${spd.measured_tier})` : "Auto (no data: none shown)"], ["fast", "Fast"], ["normal", "Normal"], ["slow", "Slow"], ["none", "Hide label"]].map(([v, t]) => `<option value="${v}" ${(spd.override || "auto") === v ? "selected" : ""}>${escapeHtml(t)}</option>`).join("")}
         </select></label>` : "";
+      const pin = pinAvailable ? `<label class="muted" style="display:flex;gap:6px;align-items:center;font-size:.8rem;margin-top:6px"><input type="checkbox" data-price-pin="${escapeHtml(String(m.service_id))}" ${pinned.has(String(m.service_id)) ? "checked" : ""}> Pin price (never auto-change)</label>` : "";
       return `<tr>
         <td data-label="BTECH Service">${escapeHtml(m.services?.name || m.service_id)}</td>
         <td data-label="Delix Service ID">${escapeHtml(m.provider_service_ref)}</td>
         <td data-label="Provider Name">${escapeHtml(m.provider_name || "—")}</td>
         <td data-label="Delix rate (KES)">${m.provider_rate != null ? "KSh " + Number(m.provider_rate).toFixed(4).replace(/\.?0+$/, "") : "—"}</td>
         <td data-label="Refill / Cancel">${m.provider_refill ? "✓" : "✕"} / ${m.provider_cancel ? "✓" : "✕"}</td>
-        <td data-label="Status">${syncBadge}${reason}${visToggle}</td>
+        <td data-label="Status">${syncBadge}${reason}${visToggle}${pin}</td>
         <td data-label="Last Synced">${fmtDateTimeOrDash(m.last_provider_sync)}</td>
         <td data-label="">
           <div style="display:flex;gap:6px">
@@ -350,6 +356,13 @@ async function loadProviderMappings() {
     })
     .join("");
 
+  body.querySelectorAll("[data-price-pin]").forEach((cb) =>
+    cb.addEventListener("change", async () => {
+      const { error } = await supabase.rpc("admin_price_follow_pin", { p_service_id: cb.dataset.pricePin, p_pinned: cb.checked });
+      if (error) { cb.checked = !cb.checked; setProviderMessage(error.message, true); return; }
+      setProviderMessage(cb.checked ? "Price pinned: automatic price follow will not change this service." : "Price unpinned: it now follows the Delix rate.");
+    })
+  );
   body.querySelectorAll("[data-speed-set]").forEach((sel) =>
     sel.addEventListener("change", async () => {
       const { error } = await supabase.rpc("admin_set_service_speed", { p_service_id: sel.dataset.speedSet, p_tier: sel.value });
@@ -422,8 +435,8 @@ async function loadCatalogueTools() {
     box.addEventListener("change", onCatalogueToolsChange);
   }
   const safe = async (name, args) => { try { const { data, error } = await supabase.rpc(name, args); return error ? null : data; } catch (_e) { return null; } };
-  const [review, history, cfg0, health, cstat, spdCfg] = await Promise.all([
-    safe("admin_catalogue_review"), safe("admin_catalogue_sync_history", { p_limit: 5 }), safe("admin_catalogue_sync_config_get"), safe("admin_provider_health"), safe("admin_catalogue_status"), safe("admin_speed_settings_get"),
+  const [review, history, cfg0, health, cstat, spdCfg, pf] = await Promise.all([
+    safe("admin_catalogue_review"), safe("admin_catalogue_sync_history", { p_limit: 5 }), safe("admin_catalogue_sync_config_get"), safe("admin_provider_health"), safe("admin_catalogue_status"), safe("admin_speed_settings_get"), safe("admin_price_follow_get"),
   ]);
   const cfg = cfg0 || (await safe("admin_catalogue_sync_settings_get"));
   const cfgMin = cfg ? Number(cfg.interval_minutes) || (Number(cfg.interval_hours) || 6) * 60 : 15;
@@ -444,6 +457,17 @@ async function loadCatalogueTools() {
       ${rev ? `<div class="table-card"><table class="data-table"><thead><tr><th>Provider service</th><th>Why</th><th>Cost → price (+30%)</th><th></th></tr></thead><tbody>${rev}</tbody></table></div>` : `<p class="muted">Nothing is waiting for review.</p>`}</details>
     <details style="margin-bottom:.75rem"><summary><strong>Sync history</strong></summary>
       ${hist ? `<div class="table-card"><table class="data-table"><thead><tr><th>Started</th><th>Run</th><th>Result</th><th>Counts</th></tr></thead><tbody>${hist}</tbody></table></div>` : `<p class="muted">No syncs recorded yet.</p>`}</details>
+    ${pf ? `<details open style="margin-bottom:.75rem"><summary><strong>Automatic price follow</strong> ${Number(pf.below_cost_now) > 0 ? `<span class="badge badge--status badge--cancelled">${Number(pf.below_cost_now)} selling below cost</span>` : `<span class="badge badge--status badge--completed">no loss-making services</span>`}</summary>
+      <div style="display:flex;flex-wrap:wrap;gap:.75rem;align-items:center;margin:.5rem 0">
+        <label><input type="checkbox" data-pf-enabled ${pf.enabled ? "checked" : ""}> Keep prices at Delix rate +</label>
+        <label><input type="number" min="0" max="500" step="1" value="${Number(pf.margin_percent)}" data-pf-margin style="width:4.5rem"> %</label>
+        <button type="button" class="btn btn--secondary btn--sm" data-pf-save>Save</button>
+        <span class="muted" style="font-size:.8rem">Runs after every successful sync. Prices below target are raised. Auto-set prices follow Delix down as well. A price you set higher by hand is never lowered. Use "Pin price" on a mapping row to exclude a service.</span></div>
+      <p class="muted" style="margin:.25rem 0">${Number(pf.below_target_now)} service(s) currently below target. Changing the percentage raises every price that falls below the new target on the next sync.</p>
+      ${(pf.held || []).length ? `<div style="margin:.5rem 0"><strong>Held for your approval</strong> <span class="muted" style="font-size:.8rem">(Delix price moved unusually far; nothing was changed)</span>
+        ${pf.held.map((h) => `<div style="display:flex;gap:.5rem;align-items:center;flex-wrap:wrap;margin:.25rem 0;font-size:.85rem">${escapeHtml(h.name)}: Ksh ${Number(h.old_price)} → ${Number(h.proposed_price)} (Delix rate ${h.previous_rate != null ? Number(h.previous_rate) + " → " : ""}${Number(h.new_rate)}) <button type="button" class="btn btn--primary btn--sm" data-pf-apply="${escapeHtml(String(h.service_id))}">Apply</button></div>`).join("")}</div>` : ""}
+      ${(pf.recent || []).length ? `<details><summary class="muted" style="font-size:.85rem">Recent automatic price changes</summary><div style="font-size:.8rem;margin-top:.25rem">${pf.recent.map((c) => `<div>${fmtDateTimeOrDash(c.at)} · ${escapeHtml(c.name)}: Ksh ${Number(c.old_price)} → ${Number(c.new_price)} <span class="muted">(${escapeHtml(String(c.reason).replace(/_/g, " "))}; Delix rate ${c.new_rate != null ? Number(c.new_rate) : "?"})</span></div>`).join("")}</div></details>` : ""}
+    </details>` : ""}
     ${spdCfg ? `<details style="margin-bottom:.75rem"><summary><strong>Delivery speed labels</strong></summary>
       <div style="display:flex;flex-wrap:wrap;gap:.75rem;align-items:center;margin:.5rem 0">
         <label>Fast = up to <input type="number" min="1" value="${Number(spdCfg.fast_max_minutes)}" data-speed-fast style="width:5rem"> min per 1,000</label>
@@ -497,6 +521,15 @@ async function onCatalogueToolsClick(e) {
       const { error } = await supabase.rpc("admin_catalogue_sync_config", { p_enabled: box.querySelector("[data-sync-enabled]").checked, p_interval_minutes: Number(box.querySelector("[data-sync-interval]").value) });
       if (error) throw new Error(error.message);
       showToast("Sync settings saved.", "success");
+    } else if (t.hasAttribute("data-pf-save")) {
+      const { error } = await supabase.rpc("admin_price_follow_config", { p_enabled: box.querySelector("[data-pf-enabled]").checked, p_margin: Number(box.querySelector("[data-pf-margin]").value) });
+      if (error) throw new Error(error.message);
+      showToast("Automatic price follow saved. It applies from the next sync.", "success");
+    } else if (t.hasAttribute("data-pf-apply")) {
+      const { data, error } = await supabase.rpc("admin_price_follow_apply", { p_service_id: t.dataset.pfApply });
+      if (error || !data?.ok) throw new Error(error?.message || `Not applied (${data?.reason || "unknown"}).`);
+      showToast(`Price set to Ksh ${data.price}.`, "success");
+      _adminServices = await loadAdminServices(); renderAdminServicesTable();
     } else if (t.hasAttribute("data-speed-save")) {
       const { error } = await supabase.rpc("admin_speed_settings", { p_fast_max_minutes: Number(box.querySelector("[data-speed-fast]").value), p_slow_min_minutes: Number(box.querySelector("[data-speed-slow]").value) });
       if (error) throw new Error(error.message);
@@ -837,6 +870,8 @@ export async function initAdminPage() {
       const box = document.querySelector("[data-support-admin]");
       if (box) box.innerHTML = `<div class="panel__body panel__body--padded"><p class="muted">Unable to load Customer Service &amp; Support right now. Please refresh and try again.</p></div>`;
     }),
+    // SmartSchedule: hidden unless the server confirms an administrator; failures stay silent.
+    import("./smartschedule-admin.js").then((m) => m.initSmartScheduleAdmin()).catch((err) => console.warn("SmartSchedule admin unavailable:", err && err.message)),
     // Cyber Defense: hidden unless the server confirms a security administrator; failures stay silent.
     import("./cyber-defense.js").then((m) => m.initCyberDefense()).catch((err) => console.warn("Cyber Defense unavailable:", err && err.message)),
     initAmbassadorAdmin().catch((err) => {
